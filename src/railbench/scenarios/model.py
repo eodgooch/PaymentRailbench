@@ -240,6 +240,9 @@ class Scenario(_Strict):
     daily_closes: tuple[ScenarioDailyClose, ...] = ()
     faults: tuple[ScenarioFault, ...] = ()
     random_faults: RandomFaults | None = None
+    # How long after the start the run goes on at least, even with nothing due: a Night
+    # waits out the Return Windows of its pulls (ADR 0018). None: until nothing is due.
+    until: timedelta | None = None
     # The Ledger's settings for the run, when the Scenario needs other than the defaults.
     instant_payout_limit: Annotated[int, Field(strict=True, ge=0)] | None = None
     seller_fee_bps: Annotated[int, Field(strict=True, ge=0, lt=10_000)] | None = None
@@ -248,6 +251,8 @@ class Scenario(_Strict):
     def _references_resolve(self) -> Self:
         if not self.payments and not self.auction_closes:
             raise ValueError("a Scenario needs at least one Payment or Auction Close")
+        if self.until is not None and self.until <= timedelta(0):
+            raise ValueError("a Scenario runs until a moment after its start")
         payouts = [p for close in self.auction_closes for p in close.payouts]
         for kind, ids in (
             ("Customer", [c.id for c in self.customers]),

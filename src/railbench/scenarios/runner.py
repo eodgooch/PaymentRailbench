@@ -17,7 +17,8 @@ of Mintwharf's buyers and of time:
    availability, Payout release, Settlement Report ingest, then Reconciliation), and repeat
    until nothing is left to do. Reconciling a Banking Day waits for the next Banking Day's
    report (ADR 0015), so a run goes on to the report after the last day with anything on
-   it, and every Banking Day it covers is reconciled;
+   it, and every Banking Day it covers is reconciled; a Scenario with `until` goes on at
+   least that long (a Night waits out its Return Windows, ADR 0018);
 5. write the Fault Manifest, report Faults included.
 
 No randomness is drawn here and no wall clock is read, so a Scenario and seed give the same
@@ -235,6 +236,7 @@ def run(
                         waiting[0].at + scenario.start if waiting else None,
                         closing[0].at + scenario.start if closing else None,
                         closing_days[0].at + scenario.start if closing_days else None,
+                        _until(scenario, now),
                         payments.next_available(),
                         reconciliation.next_due(),
                     )
@@ -258,6 +260,13 @@ def run(
         delivery_http.close()
         app_engine.dispose()
         owner.dispose()
+
+
+def _until(scenario: Scenario, now: datetime) -> datetime | None:
+    """The moment the Scenario runs until, while it's still to come."""
+    if scenario.until is None or scenario.start + scenario.until <= now:
+        return None
+    return scenario.start + scenario.until
 
 
 def _ledger_settings(scenario: Scenario) -> dict[str, int]:
@@ -320,15 +329,22 @@ def alembic_config(url: str) -> Config:
 
 
 @contextmanager
-def fresh_database(server_url: str, prefix: str = "scenario", keep: bool = False) -> Iterator[str]:
+def fresh_database(
+    server_url: str, prefix: str = "scenario", keep: bool = False, durable: bool = True
+) -> Iterator[str]:
     """A new, migrated database on the Postgres server at `server_url` (whose user may
     create databases), dropped afterwards unless `keep` (to look at it later, say through
-    the MCP server). Yields its URL."""
+    the MCP server). Yields its URL. Not `durable`, its commits don't wait for the disk
+    (`synchronous_commit = off`): a crash loses the last moments of a run, which is then
+    failed anyway, and nothing else changes; a Night, with thousands of commits, runs in
+    about half the time."""
     name = f"{prefix}_{uuid4().hex[:10]}"
     admin = create_engine(server_url, isolation_level="AUTOCOMMIT")
     try:
         with admin.connect() as connection:
             connection.execute(text(f'CREATE DATABASE "{name}"'))
+            if not durable:
+                connection.execute(text(f'ALTER DATABASE "{name}" SET synchronous_commit = off'))
         url = make_url(server_url).set(database=name).render_as_string(hide_password=False)
         command.upgrade(alembic_config(url), "head")
         yield url
