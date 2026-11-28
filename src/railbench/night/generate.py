@@ -106,6 +106,14 @@ def night(seed: int = DEFAULT_SEED, payouts: int = DEFAULT_PAYOUTS) -> Scenario:
     return _Generator(random.Random(seed), seed, payouts).scenario()
 
 
+def _proceeds(lots: tuple[ScenarioLot, ...]) -> Counter[str]:
+    """What each seller is owed from these lots: hammer prices less Mintwharf's fee."""
+    owed: Counter[str] = Counter()
+    for lot in lots:
+        owed[lot.seller] += lot.hammer_price - seller_fee(lot.hammer_price, SELLER_FEE_BPS)
+    return owed
+
+
 def owed_to(scenario: Scenario, close: ScenarioAuctionClose, seller: str) -> int:
     """What a seller is owed from the Auction Close: their hammer prices less the fee."""
     fee_bps = scenario.seller_fee_bps or 0
@@ -211,9 +219,7 @@ class _Generator:
         self, sellers: list[str], lots: tuple[ScenarioLot, ...], buyer_and_sellers: set[str]
     ) -> tuple[ScenarioPayout, ...]:
         rng = self._rng
-        owed = Counter[str]()
-        for lot in lots:
-            owed[lot.seller] += lot.hammer_price - seller_fee(lot.hammer_price, SELLER_FEE_BPS)
+        owed = _proceeds(lots)
         over_limit = sorted(s for s in sellers if owed[s] > INSTANT_PAYOUT_LIMIT)
         # At least one seller over the limit asks for an Instant Payout, so the fall-back
         # shows on every Night that has one.
@@ -233,13 +239,17 @@ class _Generator:
         if not any(p.rtp_outcome == "decline" for p in found):
             # And at least one RTP decline: the first Instant Payout RTP would have sent.
             at = next(
-                i
-                for i, p in enumerate(found)
-                if p.speed == "instant"
-                and owed[p.seller] <= INSTANT_PAYOUT_LIMIT
-                and p.seller not in buyer_and_sellers
+                (
+                    i
+                    for i, p in enumerate(found)
+                    if p.speed == "instant"
+                    and owed[p.seller] <= INSTANT_PAYOUT_LIMIT
+                    and p.seller not in buyer_and_sellers
+                ),
+                None,
             )
-            found[at] = found[at].model_copy(update={"rtp_outcome": "decline"})
+            if at is not None:
+                found[at] = found[at].model_copy(update={"rtp_outcome": "decline"})
         return tuple(found)
 
     def _seed_faults(
@@ -250,9 +260,7 @@ class _Generator:
     ) -> None:
         rng = self._rng
         each = max(1, self._payouts // 100)
-        owed = Counter[str]()
-        for lot in close.lots:
-            owed[lot.seller] += lot.hammer_price - seller_fee(lot.hammer_price, SELLER_FEE_BPS)
+        owed = _proceeds(close.lots)
         # Payouts that go out over RTP at the close: asked for, within the limit, not
         # declined, and the seller owes nothing for their own purchases.
         over_rtp = [
@@ -263,7 +271,6 @@ class _Generator:
             and owed[p.seller] <= INSTANT_PAYOUT_LIMIT
             and p.seller not in buyer_and_sellers
         ]
-        standard = [p for p in close.payouts if p.speed == "standard"]
         rtp_sellers = {p.seller for p in over_rtp}
         # Buyers who aren't sellers, so a Return reaches no Payout of their own.
         plain_pulls = [p for p in pulls if p.customer not in buyer_and_sellers]
@@ -295,6 +302,15 @@ class _Generator:
                     at=timedelta(hours=hours),
                 )
             )
+        # Standard Payouts that go out: none of the seller's buyers had a pull returned (one
+        # that did waits for good, and a Fault on it would never show).
+        returned = {p.customer for p in pulls if p.id in self._taken}
+        standard = [
+            p
+            for p in close.payouts
+            if p.speed == "standard"
+            and not any(lot.seller == p.seller and lot.buyer in returned for lot in close.lots)
+        ]
         for pull in self._pick(plain_pulls, each):
             self._add(MissingLine(id=f"missing-line-{pull.id}", payment=pull.id))
         for pull in self._pick(plain_pulls, each):

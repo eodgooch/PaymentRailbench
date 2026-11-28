@@ -6,12 +6,18 @@ from datetime import UTC, date, datetime
 
 from railbench.night.render import render
 from railbench.night.report import (
+    DECLINED,
+    INSTANT,
+    OVER_LIMIT,
+    SELLER_OWES,
+    STANDARD,
     FaultRow,
     NightReport,
     PaymentRow,
     PayoutRow,
     QueueRow,
     ReturnExceptionRow,
+    payout_kind,
 )
 from railbench.scenarios.checks import Check
 
@@ -156,3 +162,19 @@ def test_a_failed_check_says_so_and_names_what_failed() -> None:
 
 def test_an_empty_exception_queue_says_so() -> None:
     assert "No open Breaks" in render(report(queue=()))
+
+
+def test_a_payout_is_told_apart_by_its_steps() -> None:
+    def payout(requested: str, *steps: str, amount: int = 100) -> dict[str, object]:
+        return {
+            "requested": requested,
+            "amount": amount,
+            "steps": [{"step": step} for step in ("reserved", *steps)],
+        }
+
+    limit = 500
+    assert payout_kind(payout("standard", "standard", "released"), limit) == STANDARD
+    assert payout_kind(payout("instant", "instant"), limit) == INSTANT
+    assert payout_kind(payout("instant", "instant", "standard", "released"), limit) == DECLINED
+    assert payout_kind(payout("instant", "standard", amount=600), limit) == OVER_LIMIT
+    assert payout_kind(payout("instant", "standard", amount=400), limit) == SELLER_OWES

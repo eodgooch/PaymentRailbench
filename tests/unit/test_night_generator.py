@@ -162,3 +162,20 @@ def test_the_night_dumps_as_a_scenario_file_that_loads_back(
     assert main(["--dump", "--seed", "5", "--payouts", "24"]) == 0
     dumped = Scenario.model_validate(yaml.safe_load(capsys.readouterr().out))
     assert dumped == night(5, payouts=24)
+
+
+@pytest.mark.parametrize("seed", range(7, 15))
+def test_no_fault_lands_on_a_payout_that_waits_behind_a_returned_buyer(seed: int) -> None:
+    # Such a Payout is never sent, so a Fault on it would never be injected.
+    scenario = night(seed)
+    [close] = scenario.auction_closes
+    pulls = {p.id: p.customer for p in scenario.payments}
+    returned = {pulls[f.payment] for f in scenario.faults if isinstance(f, Return)}
+    waiting = {
+        p.id
+        for p in close.payouts
+        if p.speed == "standard"
+        and any(lot.seller == p.seller and lot.buyer in returned for lot in close.lots)
+    }
+    assert waiting  # there are some
+    assert not {f.payment for f in scenario.faults} & waiting

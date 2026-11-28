@@ -446,7 +446,7 @@ make night               # SEED=2026 by default; PAYOUTS=n for a smaller Night; 
 
 The Night is a Scenario generated from the seed (`railbench.night.generate`;
 `python -m railbench.night --dump` prints it as a Scenario file): one Auction Close at 17:00
-New York on Thursday 3 September 2026, the eve of Labor Day weekend, with 300 Payouts to
+New York on Thursday 3 September 2026, the Thursday before Labor Day, with 300 Payouts to
 fictional sellers, about two in five asking for an Instant Payout over RTP (a few over the
 risk limit, a few declined by RTP, and buyer-and-sellers who owe for their own purchases,
 all falling back to Standard over ACH) and the rest Standard over ACH; the buyers' ACH
