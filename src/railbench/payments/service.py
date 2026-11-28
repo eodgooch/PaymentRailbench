@@ -167,6 +167,28 @@ class PaymentNotYetKnown(PaymentsError):
     """A Provider Event for a Payment the Ledger hasn't recorded yet. Retry later."""
 
 
+def _waiting_for_availability(connection: Connection) -> list[tuple[int, datetime]]:
+    """Every settled ACH pull not yet Available or returned, with its settlement's Effective
+    Time, by Payment id."""
+    later = transitions.alias("later")
+    rows = connection.execute(
+        select(transitions.c.payment_id, transitions.c.effective_at)
+        .join(payments, payments.c.id == transitions.c.payment_id)
+        .where(
+            payments.c.direction == "pull",
+            transitions.c.state == PaymentState.SETTLED,
+            ~select(later.c.id)
+            .where(
+                later.c.payment_id == transitions.c.payment_id,
+                later.c.state.in_([PaymentState.AVAILABLE, PaymentState.RETURNED]),
+            )
+            .exists(),
+        )
+        .order_by(transitions.c.payment_id)
+    ).all()
+    return [(row.payment_id, row.effective_at) for row in rows]
+
+
 def available_at(settled_at: datetime) -> datetime:
     """When ACH money settled at `settled_at` becomes Available (ADR 0004)."""
     day = add_banking_days(new_york_date(settled_at), AVAILABLE_AFTER_BANKING_DAYS)
@@ -762,23 +784,8 @@ class Payments:
         Ledger refuses (its `available_at` inside a closed Banking Day, ADR 0016) is logged
         and left settled, and the others still move; a person acts on it."""
         now = self._clock.now()
-        later = transitions.alias("later")
         with self._engine.connect() as connection:
-            settled = connection.execute(
-                select(transitions.c.payment_id, transitions.c.effective_at)
-                .join(payments, payments.c.id == transitions.c.payment_id)
-                .where(
-                    payments.c.direction == "pull",
-                    transitions.c.state == PaymentState.SETTLED,
-                    ~select(later.c.id)
-                    .where(
-                        later.c.payment_id == transitions.c.payment_id,
-                        later.c.state.in_([PaymentState.AVAILABLE, PaymentState.RETURNED]),
-                    )
-                    .exists(),
-                )
-                .order_by(transitions.c.payment_id)
-            ).all()
+            settled = _waiting_for_availability(connection)
         moved = 0
         for payment_id, settled_at in settled:
             due = available_at(settled_at)
@@ -793,6 +800,13 @@ class Payments:
                     extra={"payment_id": payment_id, "reason": str(error)},
                 )
         return moved
+
+    def next_available(self) -> datetime | None:
+        """The earliest time a settled ACH pull's funds are due to become Available, among
+        those not Available or returned yet (due already, if the job refused one)."""
+        with self._engine.connect() as connection:
+            settled = _waiting_for_availability(connection)
+        return min((available_at(settled_at) for _, settled_at in settled), default=None)
 
     def _make_available(self, payment_id: int, due: datetime) -> bool:
         with self._engine.begin() as connection:

@@ -32,7 +32,7 @@ without its settlements (ADR 0011, ADR 0014). Determinism holds per fresh databa
 """
 
 import secrets
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -235,7 +235,7 @@ def run(
                         waiting[0].at + scenario.start if waiting else None,
                         closing[0].at + scenario.start if closing else None,
                         closing_days[0].at + scenario.start if closing_days else None,
-                        _next_available(payments, originated.values()),
+                        payments.next_available(),
                         reconciliation.next_due(),
                     )
                     if moment is not None
@@ -311,16 +311,6 @@ def _close_day(ledger: httpx.Client, close: ScenarioDailyClose) -> None:
     )
     if response.is_error:
         raise RuntimeError(f"the Ledger refused to close {close.day}: {response.text}")
-
-
-def _next_available(payments: Payments, payment_ids: Iterable[int]) -> datetime | None:
-    """The earliest time a settled Payment's funds become Available, if any are waiting."""
-    due = []
-    for payment_id in payment_ids:
-        payment = payments.payment(payment_id)
-        if payment.state == "settled" and payment.available_at is not None:
-            due.append(payment.available_at)
-    return min(due) if due else None
 
 
 def alembic_config(url: str) -> Config:

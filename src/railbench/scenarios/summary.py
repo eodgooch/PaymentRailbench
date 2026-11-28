@@ -78,6 +78,10 @@ class _Summariser:
             rows = [row for row in rows if row.customer_account in scope]
         self._payments = {row.id: row for row in rows}
         self._scope = None if scope is None else set(scope)
+        # Read once, when first needed: every row the summary names by key is committed by
+        # then, and a summary reads one moment of the database.
+        self._transaction_keys: dict[int, str] | None = None
+        self._hold_keys: dict[int, str] | None = None
 
     def summary(self) -> Summary:
         transaction_rows = {
@@ -93,6 +97,9 @@ class _Summariser:
             transaction_rows.update(
                 {row.id: row for row in self._c.execute(select(transactions)) if row.id in touching}
             )
+        entries_of: dict[int, list[Any]] = {}
+        for e in entry_rows:
+            entries_of.setdefault(e.transaction_id, []).append(e)
         found_transactions = {}
         settlement_rows = {row.transaction_id: row for row in self._c.execute(select(settlements))}
         for row in transaction_rows.values():
@@ -112,8 +119,7 @@ class _Summariser:
                         _time(e.recorded_at),
                         self._actor(e),
                     )
-                    for e in entry_rows
-                    if e.transaction_id == row.id
+                    for e in entries_of.get(row.id, [])
                 ),
                 "settlement": self._settlement(settlement_rows.get(row.id)),
                 "relates_to_day": None
@@ -455,16 +461,18 @@ class _Summariser:
         return f"{payment.idempotency_key}/{parsed[1]}"
 
     def _transaction_key(self, transaction_id: int) -> str:
-        key: str = self._c.execute(
-            select(transactions.c.idempotency_key).where(transactions.c.id == transaction_id)
-        ).scalar_one()
-        return key
+        if self._transaction_keys is None:
+            self._transaction_keys = dict(
+                self._c.execute(select(transactions.c.id, transactions.c.idempotency_key)).all()
+            )
+        return self._transaction_keys[transaction_id]
 
     def _hold_key(self, hold_id: int) -> str:
-        key: str = self._c.execute(
-            select(holds.c.idempotency_key).where(holds.c.id == hold_id)
-        ).scalar_one()
-        return key
+        if self._hold_keys is None:
+            self._hold_keys = dict(
+                self._c.execute(select(holds.c.id, holds.c.idempotency_key)).all()
+            )
+        return self._hold_keys[hold_id]
 
 
 def _time(moment: datetime) -> str:
