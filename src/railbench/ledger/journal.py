@@ -28,22 +28,14 @@ the start of the next open day, and names the closed day in `relates_to_day`.
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime
-from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
-    ColumnElement,
     Connection,
     Engine,
-    Row,
-    Select,
     Table,
-    case,
-    exists,
     func,
     insert,
-    literal,
-    or_,
     select,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -79,6 +71,7 @@ from railbench.ledger.model import (
     Transaction,
     TransactionStatus,
 )
+from railbench.ledger.reads import actor_from, read_balances
 from railbench.ledger.tables import accounts, entries, hold_ends, holds, settlements, transactions
 
 
@@ -267,30 +260,10 @@ class Journal:
         if known_at > now:
             raise NotYetKnown(f"the Ledger can't know {known_at.isoformat()} yet")
         with self._reading() as connection:
-            account = connection.execute(
-                select(accounts.c.id, accounts.c.type, accounts.c.currency).where(
-                    accounts.c.code == code
-                )
-            ).one_or_none()
-            if account is None:
-                raise AccountNotFound(f"no Account {code}")
-            sign = AccountType(account.type).normal_sign
-            sums = connection.execute(
-                _entry_balances(account.id, sign, effective_at, known_at)
-            ).one()
-            held_sum = connection.execute(_held(account.id, effective_at, known_at)).scalar_one()
-        posted, pending, outflows, held = (int(v) for v in (*sums, held_sum))
-        return Balances(
-            account=code,
-            currency=account.currency,
-            effective_at=effective_at,
-            known_at=known_at,
-            posted=posted,
-            pending=pending,
-            held=held,
-            unsettled_outflows=outflows,
-            available=posted - held - outflows,
-        )
+            found = read_balances(connection, code, effective_at, known_at)
+        if found is None:
+            raise AccountNotFound(f"no Account {code}")
+        return found
 
     def balance_moments(
         self, code: str, after: datetime, known_at: datetime | None = None
@@ -678,69 +651,6 @@ class Journal:
         return True
 
 
-def _entry_balances(
-    account_id: int, sign: int, effective_at: datetime, known_at: datetime
-) -> Select[Decimal, Decimal, Decimal]:
-    """Posted, Pending and unsettled outflows of one Account, in its normal direction
-    (Postgres sums BIGINTs as NUMERIC, hence Decimal).
-
-    An Entry is settled when its Transaction is posted, or when its Transaction's
-    Settlement is known by `known_at` and in effect by `effective_at`. Unsettled Entries are
-    grouped by Transaction, with a pending Reversal (a decline) in its original's group, so
-    a declined Transaction nets out; each group that takes money out of the Account adds
-    its net to the unsettled outflows.
-    """
-    base = func.coalesce(transactions.c.reverses_id, transactions.c.id)
-    settled = or_(
-        transactions.c.status == TransactionStatus.POSTED,
-        exists().where(
-            settlements.c.transaction_id == transactions.c.id,
-            settlements.c.effective_at <= effective_at,
-            settlements.c.recorded_at <= known_at,
-        ),
-    )
-    visible = (
-        select(
-            base.label("base"),
-            settled.label("settled"),
-            func.sum(entries.c.amount * sign).label("net"),
-        )
-        .join(transactions, transactions.c.id == entries.c.transaction_id)
-        .where(
-            entries.c.account_id == account_id,
-            entries.c.effective_at <= effective_at,
-            entries.c.recorded_at <= known_at,
-        )
-        .group_by(base, settled)
-        .subquery()
-    )
-
-    def total(value: ColumnElement[Any], where: ColumnElement[bool]) -> ColumnElement[Any]:
-        return func.coalesce(func.sum(case((where, value), else_=literal(0))), 0)
-
-    return select(
-        total(visible.c.net, visible.c.settled),
-        total(visible.c.net, ~visible.c.settled),
-        total(-func.least(visible.c.net, 0), ~visible.c.settled),
-    )
-
-
-def _held(account_id: int, effective_at: datetime, known_at: datetime) -> Select[Decimal]:
-    """The total of the Account's Holds placed and not yet ended, at `effective_at` as known
-    at `known_at`."""
-    ended = exists().where(
-        hold_ends.c.hold_id == holds.c.id,
-        hold_ends.c.effective_at <= effective_at,
-        hold_ends.c.recorded_at <= known_at,
-    )
-    return select(func.coalesce(func.sum(holds.c.amount), 0)).where(
-        holds.c.account_id == account_id,
-        holds.c.effective_at <= effective_at,
-        holds.c.recorded_at <= known_at,
-        ~ended,
-    )
-
-
 def _check_open(
     connection: Connection, effective_at: datetime, relates_to_day: date | None = None
 ) -> None:
@@ -851,7 +761,7 @@ def _read_transaction(connection: Connection, transaction_id: int) -> Transactio
             id=settlement.id,
             effective_at=settlement.effective_at,
             recorded_at=settlement.recorded_at,
-            actor=_actor_from(settlement),
+            actor=actor_from(settlement),
         ),
         entries=[
             Entry(
@@ -861,7 +771,7 @@ def _read_transaction(connection: Connection, transaction_id: int) -> Transactio
                 amount=entry.amount,
                 effective_at=entry.effective_at,
                 recorded_at=entry.recorded_at,
-                actor=_actor_from(entry),
+                actor=actor_from(entry),
             )
             for entry in entry_rows
         ],
@@ -886,7 +796,7 @@ def _read_hold(connection: Connection, hold_id: int) -> Hold:
         description=row.description,
         effective_at=row.effective_at,
         recorded_at=row.recorded_at,
-        actor=_actor_from(row),
+        actor=actor_from(row),
         ended=None
         if end is None
         else HoldEnd(
@@ -894,7 +804,7 @@ def _read_hold(connection: Connection, hold_id: int) -> Hold:
             transaction=end.transaction_id,
             effective_at=end.effective_at,
             recorded_at=end.recorded_at,
-            actor=_actor_from(end),
+            actor=actor_from(end),
         ),
     )
 
@@ -916,17 +826,6 @@ def _actor_columns(actor: Actor) -> dict[str, str | None]:
         case Person(operator_id=operator_id, proposal_id=proposal_id):
             columns |= {"actor_operator_id": operator_id, "actor_proposal_id": proposal_id}
     return columns
-
-
-def _actor_from(row: Row[Any]) -> Actor:
-    match row.actor_kind:
-        case "system_job":
-            return SystemJob(name=row.actor_job_name, version=row.actor_job_version)
-        case "provider_event":
-            return ProviderEventActor(inbox_id=row.actor_inbox_id)
-        case "person":
-            return Person(operator_id=row.actor_operator_id, proposal_id=row.actor_proposal_id)
-    raise ValueError(f"unknown Actor kind {row.actor_kind!r}")
 
 
 def _constraint(error: IntegrityError) -> str | None:
