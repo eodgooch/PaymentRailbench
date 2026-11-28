@@ -22,7 +22,8 @@ row by something stable instead:
   evidence named the stable way: a Payment by Idempotency Key, a state change as
   `<Payment key>/<state>`, an Inbox event by event ID, a Transaction by its key, a report
   as `<provider>:<date>:<SHA-256>`, a line as `<report>/<line ID>`, and a Provider
-  Adjustment decision as `<line>/<outcome>@<recorded at>`; and each Break's resolution.
+  Adjustment decision as `<line>/<outcome>@<recorded at>`; and each Break's resolution;
+- Daily Closes by their Banking Day, and each Transaction's `relates_to_day` (ADR 0016).
 
 `accounts` narrows the summary to the Payments funding those Customer Balances and the
 Ledger rows that touch them or belong to those Payments, for databases shared with other
@@ -37,6 +38,7 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, select, true
 
+from railbench.daily_close.service import recorded_closes
 from railbench.ledger.model import job_label
 from railbench.ledger.tables import accounts, entries, hold_ends, holds, settlements, transactions
 from railbench.marketplace.tables import auction_closes, lots, payout_steps, payouts
@@ -114,6 +116,9 @@ class _Summariser:
                     if e.transaction_id == row.id
                 ),
                 "settlement": self._settlement(settlement_rows.get(row.id)),
+                "relates_to_day": None
+                if row.relates_to_day is None
+                else row.relates_to_day.isoformat(),
             }
         return {
             "payments": self._summarise_payments(),
@@ -122,6 +127,15 @@ class _Summariser:
             "auction_closes": self._auction_closes(),
             "settlement_reports": self._settlement_reports(),
             "reconciliation": self._reconciliation(),
+            "daily_closes": self._daily_closes(),
+        }
+
+    def _daily_closes(self) -> dict[str, Any]:
+        if self._scope is not None:
+            return {}
+        return {
+            close.banking_day.isoformat(): close.model_dump(mode="json", exclude={"banking_day"})
+            for close in recorded_closes(self._c)
         }
 
     def _reconciliation(self) -> dict[str, Any]:

@@ -1,7 +1,7 @@
 """Scenario files (SPEC §6, ADR 0011): YAML parsed into strict models, and resolved with a
 seed into the concrete plans the Simulator follows. Same file and seed, same plans."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -96,11 +96,38 @@ def test_a_scenario_reads_from_yaml() -> None:
             id="an unknown Fault kind",
         ),
         pytest.param({"seed": "7"}, id="a seed that isn't an integer"),
+        pytest.param(
+            {
+                "daily_closes": [
+                    {"day": "2026-09-04", "at": "P2D", "operator": "op-ada"},
+                    {"day": "2026-09-04", "at": "P3D", "operator": "op-ada"},
+                ]
+            },
+            id="a Banking Day closed twice",
+        ),
+        pytest.param(
+            {"daily_closes": [{"day": "2026-09-04", "at": "P2D", "operator": "op-ada", "x": 1}]},
+            id="an unknown key on a Daily Close",
+        ),
     ],
 )
 def test_a_malformed_scenario_is_refused(changes: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         scenario(**changes)
+
+
+def test_a_scenario_closes_banking_days_by_a_person_with_an_optional_override() -> None:
+    found = scenario(
+        daily_closes=[
+            {"day": "2026-09-04", "at": "P2D", "operator": "op-ada"},
+            {"day": "2026-09-08", "at": "P6D", "operator": "op-ada", "override": "late report"},
+        ]
+    )
+
+    assert [(c.day, c.at, c.override) for c in found.daily_closes] == [
+        (date(2026, 9, 4), timedelta(days=2), None),
+        (date(2026, 9, 8), timedelta(days=6), "late report"),
+    ]
 
 
 def test_named_faults_become_the_simulators_plans() -> None:

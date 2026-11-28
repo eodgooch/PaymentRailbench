@@ -1,0 +1,47 @@
+# A Provider Adjustment on a closed day (SPEC §3.4, §10, ADR 0016). Rosa funds by ACH pull
+# on Thursday afternoon; it settles Friday 4 at 08:30 New York, but its settlement webhook
+# is delivered eight days late, on Saturday 12. The Provider corrects its fee by 1.00 on
+# Tuesday 8's report (Monday 7 September is Labor Day), at noon New York.
+# Expected:
+# - Tuesday 8's report is ingested at 20:00 and the fee correction is kept pending: the
+#   Ledger hasn't heard the pull settle;
+# - Wednesday 9's report arrives and Tuesday 8 is reconciled: one status mismatch, the
+#   pending adjustment, exposure 100;
+# - on Thursday 10 at 09:00 an operator closes Tuesday 8 with an override (the open
+#   exposure is above the default threshold of 0), recording the reason and what
+#   Reconciliation said;
+# - the late webhook lands on Saturday 12 and settles the pull on Friday 4, which is open;
+#   the funds become Available at midnight New York starting Wednesday 9, as always;
+# - the fee correction is then booked, but Tuesday 8 is closed, so both its Transactions
+#   take effect at the start of the next open day, midnight New York on Wednesday 9
+#   (04:00 UTC), and name Tuesday 8 in `relates_to_day`;
+# - nothing takes effect inside Tuesday 8 after its close; Bank Cash ends at 4900 and
+#   Provider Fees at 100; replaying the Ledger reproduces it, the close included.
+name: provider-adjustment-on-a-closed-day
+description: A pending fee correction booked after its Banking Day was closed takes effect on the next open day.
+seed: 10
+start: 2026-09-03T15:00:00-04:00 # Thursday, before the 16:00 New York ACH Cutoff
+customers:
+  - id: c-rosa
+    name: Rosa Kettleby
+payments:
+  - id: rosa-funding
+    customer: c-rosa
+    amount: 5000
+    description: Buyer funds their Customer Balance
+daily_closes:
+  - day: 2026-09-08
+    at: P6DT18H # Thursday 10, 09:00 New York
+    operator: op-marisol
+    override: Rosa's settlement webhook is late; her pending fee correction will take effect on the next open day.
+faults:
+  - id: rosa-settled-late
+    kind: delay
+    payment: rosa-funding
+    event: settled
+    by: P8D
+  - id: rosa-fee-corrected
+    kind: provider_adjustment
+    payment: rosa-funding
+    amount: 100
+    reason: fee_correction

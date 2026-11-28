@@ -27,7 +27,10 @@ and receives it. Receiving one report is one database transaction, under a lock 
      Payment's lock, until it's booked or unmatched; while the Payment neither settles nor
      ends, it stays pending, which Reconciliation sees;
    - otherwise `booked`: two posted Transactions at the line's `settled_at`, with this job
-     as Actor, through the Payment's Clearing Account, so it nets to zero at once:
+     as Actor, through the Payment's Clearing Account, so it nets to zero at once. If
+     `settled_at` falls in a closed Banking Day (a pending adjustment decided after its day
+     was closed), both are corrections instead: they take effect at the start of the next
+     open day and name the closed day (`relates_to_day`, SPEC §3.4, ADR 0016):
      - fee correction (money out of Mintwharf's account; Mintwharf bears it): Provider Fees
        debit, Clearing Account credit; then Clearing Account debit, Bank Cash credit;
      - Payout recall (part of a Payout pulled back from its recipient into Mintwharf's
@@ -54,6 +57,7 @@ from railbench.common.settlement_reports import AdjustmentReason, report_publish
 from railbench.common.signing import BadSignature
 from railbench.ledger.journal import AccountNotFound, DuplicateAccount, Journal, LedgerError
 from railbench.ledger.model import AccountType, NewAccount, NewEntry, NewTransaction, SystemJob
+from railbench.ledger.tables import entries, transactions
 from railbench.payments.accounts import bank_cash_account, clearing_account, ledger_key
 from railbench.payments.model import (
     AdjustmentOutcome,
@@ -364,17 +368,28 @@ class SettlementReports:
             what = "Payout recall"
         step = f"adjustment:{line.line_id}"
         kind = f"{payment.rail.upper()} {payment.direction} {payment.provider_payment_id}"
+        placed = journal.placement(line.settled_at)
+        late = (
+            ""
+            if placed.relates_to_day is None
+            else f", for closed Banking Day {placed.relates_to_day.isoformat()}"
+        )
         ids = []
         for key, (debit, credit), description in (
-            (step, booked, f"{kind} Provider Adjustment ({what}) {line.line_id}"),
-            (f"{step}:bank-cash", swept, f"{kind} Provider Adjustment {line.line_id}, Bank Cash"),
+            (step, booked, f"{kind} Provider Adjustment ({what}) {line.line_id}{late}"),
+            (
+                f"{step}:bank-cash",
+                swept,
+                f"{kind} Provider Adjustment {line.line_id}, Bank Cash{late}",
+            ),
         ):
             ids.append(
                 journal.post(
                     NewTransaction(
                         idempotency_key=ledger_key(payment.id, key),
                         actor=INGEST_JOB,
-                        effective_at=line.settled_at,
+                        effective_at=placed.effective_at,
+                        relates_to_day=placed.relates_to_day,
                         description=description,
                         entries=[
                             NewEntry(account=debit, currency=payment.currency, amount=size),
@@ -443,7 +458,13 @@ def _line_from(row: Row[Any]) -> ReportLine:
 
 def adjustments_query() -> Select[Any]:
     """Every Provider Adjustment decision, oldest first, with the line and report it's
-    about."""
+    about, and for a booked one when its Transaction took effect and the closed day it
+    relates to, if it's a correction."""
+    booked_at = (
+        select(func.min(entries.c.effective_at))
+        .where(entries.c.transaction_id == provider_adjustments.c.transaction_id)
+        .scalar_subquery()
+    )
     return (
         select(
             provider_adjustments,
@@ -452,12 +473,15 @@ def adjustments_query() -> Select[Any]:
             settlement_report_lines.c.amount,
             settlement_report_lines.c.settled_at,
             settlement_reports.c.report_date,
+            booked_at.label("booked_at"),
+            transactions.c.relates_to_day,
         )
         .join(
             settlement_report_lines,
             settlement_report_lines.c.id == provider_adjustments.c.line_id,
         )
         .join(settlement_reports, settlement_reports.c.id == settlement_report_lines.c.report_id)
+        .outerjoin(transactions, transactions.c.id == provider_adjustments.c.transaction_id)
         .order_by(provider_adjustments.c.id)
     )
 
@@ -468,7 +492,8 @@ def _adjustment_view(row: Row[Any]) -> ProviderAdjustment:
         line_id=row.report_line_id,
         reason=AdjustmentReason(row.reason),
         amount=row.amount,
-        effective_at=row.settled_at,
+        effective_at=row.settled_at if row.booked_at is None else row.booked_at,
+        relates_to_day=row.relates_to_day,
         outcome=AdjustmentOutcome(row.outcome),
         payment_id=row.payment_id,
         transaction_id=row.transaction_id,

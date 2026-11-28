@@ -15,7 +15,10 @@ Accounts, Auction Closes, originations, Provider Events, the two jobs, the inges
 retries of pending Provider Adjustments (at each moment one was decided), then Settlement
 Reports, in the order received, then Reconciliation, at each moment it recorded a run
 (ADR 0015; it reads only what the Ledger knew when the day's second report arrived, so it
-finds the same Breaks). A Break's resolution is a person's act, like a Transaction posted
+finds the same Breaks), then each Daily Close, at the moment it was recorded, as recorded
+(ADR 0016): not checked again, since the Break resolutions it may have waited for aren't
+replayed, so every write after it finds the day closed, and every correction is placed on
+the day it was first placed on. A Break's resolution is a person's act, like a Transaction posted
 through the API, and isn't replayed. Every
 Payment is originated from its row, a Payout's too, naming the Hold that reserves it (found
 in the target by the Hold's Idempotency Key), so a Payout's Payment exists before Provider
@@ -37,6 +40,8 @@ from typing import Any
 from sqlalchemy import Connection, Engine, select
 
 from railbench.common.clock import ManualClock
+from railbench.daily_close.model import DailyClose
+from railbench.daily_close.service import DailyCloses, recorded_closes
 from railbench.ledger.journal import Journal
 from railbench.ledger.model import AccountType, NewAccount
 from railbench.ledger.tables import accounts, holds
@@ -149,6 +154,7 @@ class StepKind(IntEnum):
     RETRY_ADJUSTMENTS = 6
     RECEIVE_REPORT = 7
     RECONCILE = 8
+    CLOSE_DAY = 9
 
 
 @dataclass(frozen=True)
@@ -186,6 +192,7 @@ def replay_inbox(
         report_rows: list[Any] = []
         retry_runs: list[datetime] = []
         reconciled: list[datetime] = []
+        day_closes: list[DailyClose] = []
         if accounts_in_scope is None:
             closes = _auction_closes(connection)
             payout_runs = payout_job_runs(connection)
@@ -194,6 +201,7 @@ def replay_inbox(
             )
             retry_runs = adjustment_retry_runs(connection)
             reconciled = sorted(set(connection.scalars(select(runs.c.recorded_at))))
+            day_closes = recorded_closes(connection)
     providers = {p.provider for p in payment_rows}
     if len(providers) > 1:
         raise NotImplementedError(f"replaying more than one Provider: {sorted(providers)}")
@@ -220,6 +228,7 @@ def replay_inbox(
             *(Step(at, StepKind.RETRY_ADJUSTMENTS, n) for n, at in enumerate(retry_runs)),
             *(Step(r.received_at, StepKind.RECEIVE_REPORT, r.id, r) for r in report_rows),
             *(Step(at, StepKind.RECONCILE, n) for n, at in enumerate(reconciled)),
+            *(Step(d.recorded_at, StepKind.CLOSE_DAY, n, d) for n, d in enumerate(day_closes)),
         ],
         key=lambda step: step.sort_key,
     )
@@ -232,6 +241,7 @@ def replay_inbox(
     marketplace = Marketplace(target, clock, journal, service)
     reports = SettlementReports(target, clock, journal, provider)
     reconciliation = Reconciliation(target, clock, provider)  # no settle margin, as recorded
+    daily = DailyCloses(target, clock, [reconciliation], threshold_cents=0)  # replayed as is
 
     for step in steps:
         clock.set(step.at)
@@ -274,6 +284,8 @@ def replay_inbox(
                 reports.replay(row.provider, row.report_date, bytes(row.body), row.headers)
             case StepKind.RECONCILE:
                 reconciliation.reconcile_due()
+            case StepKind.CLOSE_DAY:
+                daily.replay(row)
 
 
 def _auction_closes(connection: Connection) -> list[tuple[Any, NewAuctionClose]]:

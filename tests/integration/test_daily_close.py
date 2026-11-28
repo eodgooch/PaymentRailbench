@@ -52,8 +52,9 @@ from railbench.reconciliation.matching import BreakType
 from railbench.reconciliation.model import NewResolution, Resolver
 from railbench.reconciliation.service import CsvReports, Reconciliation
 from railbench.scenarios.model import load
-from railbench.scenarios.replay import RecordedProvider
-from railbench.scenarios.runner import fresh_database, run
+from railbench.scenarios.replay import RecordedProvider, replay_inbox
+from railbench.scenarios.runner import Run, fresh_database, run
+from railbench.scenarios.summary import ledger_summary
 from tests.integration.helpers import unique
 
 pytestmark = pytest.mark.integration
@@ -643,3 +644,114 @@ def test_close_day_from_the_command_line(
     out = capsys.readouterr()
     assert "not reconciled" in out.err
     assert f"{day} closed with an override by op-marisol" in out.out
+
+
+# The issue's case, end to end: a Provider Adjustment arriving for a closed day.
+
+
+@dataclass(frozen=True)
+class Kept:
+    url: str
+    found: Run
+
+
+@pytest.fixture(scope="module")
+def adjusted(database_url: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Kept]:
+    with fresh_database(database_url, prefix="adjusted") as url:
+        yield Kept(
+            url,
+            run(
+                load(SCENARIOS / "provider-adjustment-on-a-closed-day.yaml"),
+                url,
+                manifest_path=tmp_path_factory.mktemp("manifests") / "adjusted.json",
+            ),
+        )
+
+
+def test_a_provider_adjustment_for_a_closed_day_takes_effect_on_the_next_open_day(
+    adjusted: Kept,
+) -> None:
+    summary = adjusted.found.summary
+    [report] = summary["settlement_reports"]["simulator:2026-09-08"]
+    [line] = [line for line in report["lines"] if line["type"] == "adjustment"]
+    assert [d["outcome"] for d in line["adjustments"]] == ["pending", "booked"]
+    booked = line["adjustments"][-1]
+    corrections = {
+        key: t for key, t in summary["transactions"].items() if t["relates_to_day"] is not None
+    }
+
+    assert set(corrections) == {booked["transaction"], f"{booked['transaction']}:bank-cash"}
+    wednesday_midnight = banking_day_starts(WEDNESDAY)
+    for correction in corrections.values():
+        assert correction["relates_to_day"] == "2026-09-08"
+        assert {datetime.fromisoformat(e[3]) for e in correction["entries"]} == {wednesday_midnight}
+    by_account = {e[0]: e[2] for e in corrections[booked["transaction"]]["entries"]}
+    assert by_account["provider-fees:usd"] == 100
+    # It was decided after the close, once the late webhook landed on Saturday 12.
+    close = summary["daily_closes"]["2026-09-08"]
+    decided_at = datetime.fromisoformat(booked["recorded_at"])
+    assert decided_at > datetime.fromisoformat(close["recorded_at"])
+    assert decided_at == at_new_york(
+        date(2026, 9, 12), datetime.min.time().replace(hour=8, minute=30)
+    )
+    assert close["override"]["reason"].startswith("Rosa's settlement webhook is late")
+    assert close["actor"]["operator_id"] == "op-marisol"
+    [status] = close["reconciliation"]
+    assert (status["reconciled"], status["open_exposure"]) == (True, {"USD": 100})
+
+
+def test_the_adjustment_shows_where_it_took_effect_and_the_day_it_relates_to(
+    adjusted: Kept,
+) -> None:
+    engine = make_engine(adjusted.url, role=LEDGER_APP_ROLE)
+    try:
+        client = TestClient(
+            create_ledger_app(
+                engine,
+                ManualClock(adjusted.found.ticks[-1]),
+                provider=RecordedProvider("simulator", {}),
+            )
+        )
+        [report] = client.get("/settlement-reports/simulator/2026-09-08").json()
+        [adjustment] = [line["adjustment"] for line in report["lines"] if line["adjustment"]]
+        assert adjustment["outcome"] == "booked"
+        assert datetime.fromisoformat(adjustment["effective_at"]) == banking_day_starts(WEDNESDAY)
+        assert adjustment["relates_to_day"] == "2026-09-08"
+        transaction = client.get(f"/transactions/{adjustment['transaction_id']}").json()
+        assert transaction["relates_to_day"] == "2026-09-08"
+    finally:
+        engine.dispose()
+
+
+def test_nothing_took_effect_inside_the_closed_day(adjusted: Kept) -> None:
+    owner = create_engine(adjusted.url)
+    try:
+        with owner.connect() as connection:
+            inside = {
+                table: connection.scalar(
+                    text(
+                        f"SELECT count(*) FROM ledger.{table} WHERE "
+                        "(effective_at AT TIME ZONE 'America/New_York')::date = '2026-09-08'"
+                    )
+                )
+                for table in ("entries", "settlements", "holds", "hold_ends")
+            }
+    finally:
+        owner.dispose()
+    assert inside == dict.fromkeys(inside, 0)
+
+
+def test_the_closed_day_scenario_replays_exactly(adjusted: Kept, database_url: str) -> None:
+    with fresh_database(database_url, prefix="adjusted_replay") as target_url:
+        owner = create_engine(adjusted.url)
+        target = make_engine(target_url, role=LEDGER_APP_ROLE)
+        try:
+            replay_inbox(owner, target)
+        finally:
+            owner.dispose()
+            target.dispose()
+        replayed = create_engine(target_url)
+        try:
+            assert ledger_summary(replayed) == adjusted.found.summary
+        finally:
+            replayed.dispose()
