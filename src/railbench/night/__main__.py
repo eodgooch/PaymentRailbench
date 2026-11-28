@@ -3,7 +3,9 @@
 `make night [SEED=n]` runs this against `make dev`'s Postgres (DATABASE_URL), on simulated
 time, and writes the static HTML report. It exits 1 if a Ledger check failed; open Breaks
 are the Night's output, not a failure. `--dump` prints the Night's Scenario as YAML instead,
-a file `make scenario` can run.
+a file `make scenario` can run. The Fault Manifest is written to its own file, never next to
+the published page. `--keep` keeps the Night's database for the MCP server; like every
+Night database, it doesn't wait for the disk on commit (`synchronous_commit = off`).
 """
 
 import argparse
@@ -35,7 +37,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--database-url", default=None, help="a Postgres server to make throwaway databases on"
     )
     parser.add_argument(
-        "--keep", action="store_true", help="keep the Night's database, and print its name"
+        "--keep",
+        action="store_true",
+        help="keep the Night's database, and print its name (it has synchronous_commit off)",
     )
     parser.add_argument(
         "--dump", action="store_true", help="print the Night's Scenario as YAML and stop"
@@ -47,7 +51,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(yaml.safe_dump(scenario.model_dump(mode="json", exclude_none=True), sort_keys=False))
         return 0
 
-    found = run_night(
+    finished = run_night(
         args.database_url or Settings().database_url,
         seed=args.seed,
         payouts=args.payouts,
@@ -56,21 +60,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest_path=args.manifest,
         keep=args.keep,
     )
-    report = found.report
+    report = finished.report
     print(
         f"Night, seed {report.seed}: {sum(p.payouts for p in report.payouts)} Payouts, "
-        f"{len(report.faults)} Faults, {len(report.banking_days)} Banking Days, "
-        f"{len(found.run.ticks)} ticks"
+        f"{report.faults} Faults, {len(report.banking_days)} Banking Days, "
+        f"{len(finished.run.ticks)} ticks"
     )
     for check in report.checks:
         print(f"  {'pass' if check.passed else 'FAIL'}  {check.name}: {check.detail}")
         for failure in check.failures:
             print(f"        {failure}")
     print(f"Exception Queue: {len(report.queue)} open Breaks")
-    print(f"Fault Manifest: {found.run.manifest_path}")
-    print(f"Report: {found.path}")
-    if found.kept_database:
-        db = found.kept_database
+    print(f"Fault Manifest: {finished.run.manifest_path}")
+    print(f"Report: {finished.path}")
+    if finished.kept_database:
+        db = finished.kept_database
         print(f'Kept database {db}: drop it with DROP DATABASE "{db}" when done')
     return 0 if report.passed else 1
 

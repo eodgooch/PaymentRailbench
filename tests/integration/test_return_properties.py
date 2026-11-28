@@ -28,7 +28,7 @@ from railbench.payments.accounts import recovery_receivable_account
 from railbench.payments.model import NewPayment
 from railbench.payments.provider import SimulatorProvider
 from railbench.payments.service import Payments
-from railbench.scenarios.checks import deficits_are_in_recovery_receivable
+from railbench.scenarios.checks import no_customer_balance_is_short
 from railbench.scenarios.runner import fresh_database
 from railbench.scenarios.summary import ledger_summary
 from tests.integration.helpers import END_OF_TIME
@@ -168,7 +168,7 @@ def test_a_return_moves_exactly_the_deficit_to_recovery_receivable(
         assert raised[0].late == (returned_at > available_at)
     assert payments.payment(pulls["other"].id).return_exceptions == []
     # The same invariant as the Night's report checks it (railbench.scenarios.checks).
-    check = deficits_are_in_recovery_receivable(
+    check = no_customer_balance_is_short(
         ledger_summary(ledger, {customer}), lambda code: journal.balances(code, END_OF_TIME)
     )
     assert check.passed, check.failures

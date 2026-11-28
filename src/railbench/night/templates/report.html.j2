@@ -75,7 +75,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 0.85rem; }
 <div class="tiles">
   <div class="tile"><div class="label">Payouts</div><div class="value">{{ payouts }}</div><div class="sub">{{ paid_out|money(report.currency) }}</div></div>
   <div class="tile"><div class="label">Lots sold</div><div class="value">{{ report.lots }}</div><div class="sub">{{ report.hammer_total|money(report.currency) }}</div></div>
-  <div class="tile"><div class="label">Faults injected</div><div class="value">{{ report.faults|length }}</div><div class="sub">from the Fault Manifest</div></div>
+  <div class="tile"><div class="label">Faults injected</div><div class="value">{{ report.faults }}</div><div class="sub">from the Fault Manifest</div></div>
   <div class="tile"><div class="label">Open Breaks</div><div class="value">{{ report.queue|length }}</div><div class="sub">{{ report.queue|sum(attribute="exposure")|money(report.currency) }} exposed</div></div>
   <div class="tile"><div class="label">Return exceptions</div><div class="value">{{ report.return_exceptions|length }}</div><div class="sub">{{ report.return_exceptions|sum(attribute="exposure")|money(report.currency) }} to recover</div></div>
   <div class="tile"><div class="label">Banking Days</div><div class="value">{{ report.banking_days|length }}</div><div class="sub">{{ report.reconciled_days }} reconciled</div></div>
@@ -117,27 +117,17 @@ footer { margin-top: 48px; color: var(--muted); font-size: 0.85rem; }
 <div class="scroll"><table>
   <thead><tr><th>Fault</th><th class="num">Injected</th></tr></thead>
   <tbody>
-  {% for kind, faults in report.faults|groupby("kind") %}
-    <tr><td><code>{{ kind }}</code></td><td class="num">{{ faults|length }}</td></tr>
+  {% for kind, count in report.fault_counts %}
+    <tr><td><code>{{ kind }}</code></td><td class="num">{{ count }}</td></tr>
   {% endfor %}
   </tbody>
 </table></div>
-<details>
-  <summary>Every Fault, with its true root cause</summary>
-  <div class="scroll"><table>
-    <thead><tr><th>Fault</th><th>Payment</th><th>Cause</th><th>Root cause</th></tr></thead>
-    <tbody>
-    {% for fault in report.faults %}
-      <tr><td><code>{{ fault.fault_id }}</code></td><td><code>{{ fault.payment }}</code></td><td><code>{{ fault.cause_code }}</code></td><td>{{ fault.root_cause|masked }}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table></div>
-</details>
+<p class="muted">Counts only: which Payment each Fault hit, and its true root cause, stay in the Fault Manifest, which the triage agent is scored against. Seed <code>{{ report.seed }}</code> reproduces the whole Night.</p>
 </section>
 
 <section>
 <h2>Ledger checks</h2>
-<p>The invariants the property tests check after every step, here on the whole Night, as known at its end.</p>
+<p>The invariants the property tests check after every step, here on the whole Night, as known at its end. At the end nothing may be in flight, so every Clearing Account must be at zero; and no Customer Balance may be short at all, whatever made it short (a Return, a Provider Adjustment or anything else), except a buyer's by their own pulls still in flight.</p>
 <div class="scroll"><table>
   <thead><tr><th>Check</th><th>Result</th><th>Numbers</th></tr></thead>
   <tbody>

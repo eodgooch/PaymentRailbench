@@ -4,12 +4,17 @@ One definition of each, used by the property tests after every step and by the N
 report, which shows each one passed or failed with its numbers:
 
 - every Transaction balances per currency;
-- each Clearing Account nets to zero once everything it holds has settled: it holds exactly
-  the ACH Payments through it still in flight, a pull's amount and minus a push's;
-- every deficit a Return left is in Recovery Receivable: no Customer Balance that had a
-  pull returned is short (Posted less unsettled outflows below zero), and each Recovery
-  Receivable holds exactly what its return exceptions moved there;
-- replaying the Inbox reproduces the Ledger: two summaries are equal.
+- each Payment's own Entries in its Clearing Account add up to what it still has in flight
+  (an ACH Payment submitted and not yet settled or ended: + a pull's amount, - a push's;
+  anything else: zero), and every Clearing Account Entry belongs to a Payment
+  (`clearing_accounts_hold_what_is_in_flight`, true after every step); and, once a run has
+  ended, nothing is in flight and every Clearing Account is at exactly zero
+  (`clearing_accounts_net_to_zero`). Checked per Payment, so two wrong ones can't cancel;
+- no Customer Balance is short (Posted less unsettled outflows below zero), except a
+  buyer's by at most their own ACH pulls still in flight, and each Recovery Receivable
+  holds exactly what its return exceptions moved there: a deficit is never left in a
+  Customer Balance, whatever caused it (`no_customer_balance_is_short`);
+- replaying the Inbox reproduces the Ledger: two summaries are equal, row by row.
 
 A check reads only the summary (and, for balances, the Ledger's own derivation through a
 lookup the caller gives it), so it works on a summary narrowed to some Customer Balances as
@@ -24,11 +29,18 @@ from pydantic import BaseModel, ConfigDict
 
 from railbench.common.money import format_amount
 from railbench.ledger.model import Balances
-from railbench.payments.accounts import clearing_account
-from railbench.scenarios.summary import Summary
+from railbench.payments.accounts import (
+    clearing_account,
+    is_clearing_account,
+    is_customer_balance,
+)
+from railbench.scenarios.summary import Summary, payment_states
 
 MAX_FAILURES = 20
-CLEARING_PREFIX = "clearing:"
+# How many differing rows a failed replay names per section.
+MAX_DIFFERENCES = 5
+# The states of an ACH pull not yet settled or ended: its buyer awaits it.
+AWAITED = {"created", "submitted"}
 
 
 class Check(BaseModel):
@@ -69,90 +81,156 @@ def transactions_balance(summary: Summary) -> Check:
     )
 
 
-def _states(payment: dict[str, Any]) -> list[str]:
-    return [step["state"] for step in payment["transitions"]]
+class _Clearing:
+    """Each Payment's Entries in its own Clearing Account, what it has in flight, and each
+    Clearing Account's balance."""
+
+    def __init__(self, summary: Summary) -> None:
+        self.held: Counter[str] = Counter()  # by Payment Idempotency Key
+        self.in_flight: Counter[str] = Counter()
+        self.balances: Counter[str] = Counter()  # by Clearing Account
+        self.unattributed: list[str] = []
+        accounts = {
+            key: clearing_account(p["provider"], p["rail"], p["currency"])
+            for key, p in summary["payments"].items()
+        }
+        for key, payment in summary["payments"].items():
+            if payment_states(payment)[-1:] == ["submitted"]:
+                sign = 1 if payment["direction"] == "pull" else -1
+                self.in_flight[key] = sign * payment["amount"]
+        for transaction_key, transaction in summary["transactions"].items():
+            # The summary keys a Payment's Ledger rows `<its Idempotency Key>/<step>`.
+            owner = transaction_key.rsplit("/", 1)[0]
+            for account, _currency, amount, *_ in transaction["entries"]:
+                if not is_clearing_account(account):
+                    continue
+                self.balances[account] += amount
+                if accounts.get(owner) == account:
+                    self.held[owner] += amount
+                else:
+                    self.unattributed.append(f"{transaction_key}: {amount} in {account}")
+        self.payments = sorted(set(self.held) | set(self.in_flight))
+
+    @property
+    def flying(self) -> int:
+        return sum(1 for amount in self.in_flight.values() if amount)
+
+    def failures(self) -> list[str]:
+        wrong = [
+            f"{key}: holds {self.held[key]}, has {self.in_flight[key]} in flight"
+            for key in self.payments
+            if self.held[key] != self.in_flight[key]
+        ]
+        return wrong + [f"no Payment's: {entry}" for entry in self.unattributed]
+
+    def detail(self) -> str:
+        accounts = ", ".join(f"{code} at {total}" for code, total in sorted(self.balances.items()))
+        return (
+            f"{len(self.payments)} Payments through {len(self.balances)} Clearing Accounts"
+            f" ({accounts or 'none'}); {self.flying} Payments in flight"
+        )
+
+
+def clearing_accounts_hold_what_is_in_flight(summary: Summary) -> Check:
+    """Each Payment's Clearing Account Entries add up to what it has in flight, and every
+    Clearing Account Entry is a Payment's. True after every step of a run."""
+    clearing = _Clearing(summary)
+    return _check(
+        "Each Payment's Clearing Account holds exactly what it has in flight",
+        clearing.detail(),
+        clearing.failures(),
+    )
 
 
 def clearing_accounts_net_to_zero(summary: Summary) -> Check:
-    """Each Clearing Account holds exactly its ACH Payments still in flight (submitted and
-    not yet settled or ended): + a pull's amount, - a push's. Zero once all have settled."""
-    held: Counter[str] = Counter()
-    for transaction in summary["transactions"].values():
-        for account, _currency, amount, *_ in transaction["entries"]:
-            if account.startswith(CLEARING_PREFIX):
-                held[account] += amount
-    expected: Counter[str] = Counter()
-    in_flight = 0
-    for payment in summary["payments"].values():
-        states = _states(payment)
-        if states and states[-1] == "submitted":
-            code = clearing_account(payment["provider"], payment["rail"], payment["currency"])
-            sign = 1 if payment["direction"] == "pull" else -1
-            expected[code] += sign * payment["amount"]
-            in_flight += 1
-    accounts = sorted(set(held) | set(expected))
-    failures = [
-        f"{code}: {held[code]}, expected {expected[code]}"
-        for code in accounts
-        if held[code] != expected[code]
+    """Once a run has ended: no ACH Payment is in flight, each Payment's Clearing Account
+    Entries net to zero, every Entry there is a Payment's, and every Clearing Account is
+    at exactly zero."""
+    clearing = _Clearing(summary)
+    failures = clearing.failures()
+    failures += [f"{key}: still in flight" for key, v in sorted(clearing.in_flight.items()) if v]
+    failures += [
+        f"{code}: at {total}, not zero"
+        for code, total in sorted(clearing.balances.items())
+        if total
     ]
-    detail = f"{len(accounts)} Clearing Accounts, " + (
-        f"{in_flight} Payments still in flight" if in_flight else "every one at zero"
-    )
-    return _check("Clearing Accounts net to zero once settled", detail, failures)
+    return _check("Clearing Accounts net to zero, nothing in flight", clearing.detail(), failures)
 
 
-def deficits_are_in_recovery_receivable(
-    summary: Summary, balance: Callable[[str], Balances]
-) -> Check:
-    """No Customer Balance that had a pull returned is short, and each Recovery Receivable
-    holds exactly the exposures its return exceptions recorded (ADR 0013). `balance` reads
-    an Account's balances as the Ledger derives them (at the moment checked)."""
-    returned: set[str] = set()
-    owed: Counter[str] = Counter()
+def no_customer_balance_is_short(summary: Summary, balance: Callable[[str], Balances]) -> Check:
+    """No Customer Balance is short (Posted less unsettled outflows below zero), except a
+    buyer's by at most their own ACH pulls still in flight (ADR 0012: an Auction Close books
+    before the buyer's funds settle), and each Recovery Receivable holds exactly the
+    exposures its return exceptions recorded (ADR 0013). `balance` reads an Account's
+    balances as the Ledger derives them, at the moment checked."""
+    customers: set[str] = set()
+    for transaction in summary["transactions"].values():
+        customers |= {entry[0] for entry in transaction["entries"] if is_customer_balance(entry[0])}
+    awaited: Counter[str] = Counter()  # each Customer Balance's pulls still in flight
+    owed: Counter[str] = Counter()  # by Recovery Receivable
+    moved: Counter[str] = Counter()  # by currency
     exceptions = 0
     for payment in summary["payments"].values():
-        if payment["direction"] == "pull" and "returned" in _states(payment):
-            returned.add(payment["customer_account"])
+        states = payment_states(payment)
+        if payment["direction"] == "pull" and states and states[-1] in AWAITED:
+            awaited[payment["customer_account"]] += payment["amount"]
         for raised in payment["return_exceptions"]:
             owed[raised["recovery_account"]] += raised["exposure"]
+            moved[raised["currency"]] += raised["exposure"]
             exceptions += 1
     failures = []
-    for code in sorted(returned):
-        found = balance(code)
-        short = found.posted - found.unsettled_outflows
-        if short < 0:
-            failures.append(f"{code}: {short} after a Return")
-    total = 0
+    for code in sorted(customers):
+        balances = balance(code)
+        left = balances.posted - balances.unsettled_outflows
+        if left + awaited[code] < 0:
+            failures.append(f"{code}: short {-left}, with {awaited[code]} in pulls in flight")
     for code in sorted(owed):
         posted = balance(code).posted
-        total += posted
         if posted != owed[code]:
             failures.append(f"{code}: {posted}, return exceptions say {owed[code]}")
-    currencies = {code.rsplit(":", 1)[-1].upper() for code in owed} or {"USD"}
-    moved = (
-        format_amount(total, currencies.pop()) if len(currencies) == 1 else f"{total} Minor Units"
-    )
+    total = ", ".join(format_amount(v, c) for c, v in sorted(moved.items())) or "nothing"
     detail = (
-        f"{len(returned)} Customer Balances had a pull returned; {exceptions} return exceptions "
-        f"moved {moved} to {len(owed)} Recovery Receivables"
+        f"{len(customers)} Customer Balances, none short but for buyers' pulls in flight; "
+        f"{exceptions} return exceptions moved {total} to {len(owed)} Recovery Receivables"
     )
-    return _check("Every deficit a Return left is in Recovery Receivable", detail, failures)
+    return _check(
+        "No Customer Balance is left short: deficits are in Recovery Receivable",
+        detail,
+        failures,
+    )
 
 
 def replay_reproduces_the_ledger(original: Summary, replayed: Summary) -> Check:
-    """Replaying the Inbox into an empty Ledger gave the same summary, section by section."""
+    """Replaying the Inbox into an empty Ledger gave the same summary, row by row. A
+    failure names the first rows that differ in each section, and their differing fields."""
     failures = []
     for section in sorted(set(original) | set(replayed)):
         theirs, ours = original.get(section, {}), replayed.get(section, {})
         if theirs == ours:
             continue
-        keys = set(theirs) | set(ours)
-        differ = sum(1 for key in keys if theirs.get(key) != ours.get(key))
-        failures.append(f"{section}: {differ} of {len(keys)} differ")
+        keys = sorted(set(theirs) | set(ours))
+        differ = [key for key in keys if theirs.get(key) != ours.get(key)]
+        named = "; ".join(_difference(key, theirs, ours) for key in differ[:MAX_DIFFERENCES])
+        more = len(differ) - MAX_DIFFERENCES
+        failures.append(
+            f"{section}: {len(differ)} of {len(keys)} differ: {named}"
+            + (f"; and {more} more" if more > 0 else "")
+        )
     rows = sum(len(value) for value in original.values())
     return _check(
         "Replaying the Inbox reproduces the Ledger",
         f"{rows} rows compared across {len(original)} sections",
         failures,
     )
+
+
+def _difference(key: str, original: dict[str, Any], replayed: dict[str, Any]) -> str:
+    if key not in replayed:
+        return f"{key} missing from the replay"
+    if key not in original:
+        return f"{key} only in the replay"
+    theirs, ours = original[key], replayed[key]
+    if isinstance(theirs, dict) and isinstance(ours, dict):
+        fields = sorted(f for f in set(theirs) | set(ours) if theirs.get(f) != ours.get(f))
+        return f"{key} ({', '.join(fields)})"
+    return key

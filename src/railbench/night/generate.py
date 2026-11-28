@@ -224,11 +224,11 @@ class _Generator:
         # At least one seller over the limit asks for an Instant Payout, so the fall-back
         # shows on every Night that has one.
         asks_over = rng.choice(over_limit) if over_limit else None
-        found = []
+        payouts = []
         for n, seller in enumerate(sellers, start=1):
             instant = seller == asks_over or rng.random() < INSTANT_SHARE
             declined = instant and rng.random() < RTP_DECLINE_SHARE
-            found.append(
+            payouts.append(
                 ScenarioPayout(
                     id=f"payout-{n:04d}",
                     seller=seller,
@@ -236,12 +236,12 @@ class _Generator:
                     rtp_outcome="decline" if declined else "settle",
                 )
             )
-        if not any(p.rtp_outcome == "decline" for p in found):
+        if not any(p.rtp_outcome == "decline" for p in payouts):
             # And at least one RTP decline: the first Instant Payout RTP would have sent.
             at = next(
                 (
                     i
-                    for i, p in enumerate(found)
+                    for i, p in enumerate(payouts)
                     if p.speed == "instant"
                     and owed[p.seller] <= INSTANT_PAYOUT_LIMIT
                     and p.seller not in buyer_and_sellers
@@ -249,8 +249,8 @@ class _Generator:
                 None,
             )
             if at is not None:
-                found[at] = found[at].model_copy(update={"rtp_outcome": "decline"})
-        return tuple(found)
+                payouts[at] = payouts[at].model_copy(update={"rtp_outcome": "decline"})
+        return tuple(payouts)
 
     def _seed_faults(
         self,

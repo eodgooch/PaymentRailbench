@@ -35,10 +35,13 @@ def test_the_night_passes_every_ledger_check(first: NightRun) -> None:
     assert first.report.passed
     assert [check.name for check in first.report.checks] == [
         "Every Transaction balances per currency",
-        "Clearing Accounts net to zero once settled",
-        "Every deficit a Return left is in Recovery Receivable",
+        "Clearing Accounts net to zero, nothing in flight",
+        "No Customer Balance is left short: deficits are in Recovery Receivable",
         "Replaying the Inbox reproduces the Ledger",
     ]
+    # Nothing is left in flight once the Return Windows have passed.
+    payments = first.run.summary["payments"].values()
+    assert not [p for p in payments if p["transitions"][-1]["state"] in {"created", "submitted"}]
 
 
 def test_the_night_pays_out_over_both_rails_and_waits_out_the_return_windows(
@@ -63,8 +66,9 @@ def test_every_seeded_fault_shows_up_as_its_break_or_return_exception(first: Nig
     assert queue == sorted(queue, reverse=True)  # by exposure, then oldest
     assert any(row.late for row in report.return_exceptions)
     assert any(not row.late for row in report.return_exceptions)
-    returned = {f.payment for f in report.faults if f.kind == "return"}
-    assert len(report.return_exceptions) <= len(returned)
+    returned = sum(1 for f in first.run.manifest.faults if f.kind == "return")
+    assert 0 < len(report.return_exceptions) <= returned
+    assert dict(report.fault_counts)["return"] == returned
 
 
 def test_the_same_seed_writes_the_same_page_and_another_seed_another(
@@ -75,3 +79,8 @@ def test_the_same_seed_writes_the_same_page_and_another_seed_another(
     other = small_night(database_url, tmp_path, seed=12)
     assert other.path.read_bytes() != first.path.read_bytes()
     assert other.report.passed
+    # The page names no Payment a Fault hit and no root cause; the manifest has them.
+    page = first.path.read_text()
+    for fault in first.run.manifest.faults:
+        assert fault.root_cause not in page
+        assert fault.fault_id not in page

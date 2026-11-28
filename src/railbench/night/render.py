@@ -19,15 +19,20 @@ from railbench.night.report import NightReport
 TEMPLATE = "report.html.j2"
 
 
-def when(moment: datetime) -> str:
-    """`Thu 3 Sep 2026, 17:00 EDT`."""
-    local = moment.astimezone(NEW_YORK)
-    return f"{local:%a} {local.day} {local:%b %Y, %H:%M %Z}"
+# Day and month names from fixed tables, not `%a` and `%b`, which follow the locale.
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
-def day(found: date) -> str:
+def day(when_: date) -> str:
     """`Fri 4 Sep 2026`."""
-    return f"{found:%a} {found.day} {found:%b %Y}"
+    return f"{DAYS[when_.weekday()]} {when_.day} {MONTHS[when_.month - 1]} {when_.year}"
+
+
+def when(moment: datetime) -> str:
+    """`Thu 3 Sep 2026, 17:00 EDT`: New York time, named by its zone's abbreviation."""
+    local = moment.astimezone(NEW_YORK)
+    return f"{day(local.date())}, {local.hour:02d}:{local.minute:02d} {local.tzname()}"
 
 
 def age(seconds: int) -> str:

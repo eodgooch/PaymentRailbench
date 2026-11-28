@@ -66,7 +66,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: night-report
-          path: |
-            build/night/
-            reports/manifests/
+          path: build/night/
+          if-no-files-found: warn
+
+      # Apart from the page, which #13 publishes: the agent is scored against it.
+      - name: Keep the Fault Manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: night-fault-manifest
+          path: reports/manifests/
           if-no-files-found: warn

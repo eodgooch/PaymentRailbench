@@ -7,8 +7,9 @@ from typing import Any
 import pytest
 
 from railbench.night import __main__ as cli
-from railbench.night.run import NightRun
+from railbench.night.run import DEFAULT_OUTPUT, NightRun
 from railbench.scenarios.checks import Check
+from railbench.scenarios.manifest import DEFAULT_DIRECTORY
 from tests.unit.test_night_report import report
 
 
@@ -36,3 +37,10 @@ def test_the_exit_code_says_whether_every_ledger_check_passed(
     check = Check(name="Every Transaction balances per currency", passed=passed, detail="")
     monkeypatch.setattr(cli, "run_night", fake_run((check,)))
     assert cli.main(["--database-url", "postgresql+psycopg://unused/x"]) == exit_code
+
+
+def test_the_fault_manifest_is_never_written_where_the_page_is_published() -> None:
+    published = DEFAULT_OUTPUT.parent.resolve()
+    manifests = DEFAULT_DIRECTORY.resolve()
+    assert published not in (manifests, *manifests.parents)
+    assert manifests not in (published, *published.parents)

@@ -4,14 +4,16 @@ self-contained page."""
 import re
 from datetime import UTC, date, datetime
 
-from railbench.night.render import render
+import pytest
+from pydantic import ValidationError
+
+from railbench.night.render import day, render, when
 from railbench.night.report import (
     DECLINED,
     INSTANT,
     OVER_LIMIT,
     SELLER_OWES,
     STANDARD,
-    FaultRow,
     NightReport,
     PaymentRow,
     PayoutRow,
@@ -52,15 +54,7 @@ def report(**changes: object) -> NightReport:
                 states=(("available", 1), ("returned", 1)),
             ),
         ),
-        faults=(
-            FaultRow(
-                fault_id="late-r10-pull-0001",
-                kind="return",
-                cause_code="late_return",
-                payment="pull-0001",
-                root_cause="R10 Late Return after the funds were Available",
-            ),
-        ),
+        fault_counts=(("missing_report_line", 1), ("return", 2)),
         return_exceptions=(
             ReturnExceptionRow(
                 customer="c-0001",
@@ -178,3 +172,23 @@ def test_a_payout_is_told_apart_by_its_steps() -> None:
     assert payout_kind(payout("instant", "instant", "standard", "released"), limit) == DECLINED
     assert payout_kind(payout("instant", "standard", amount=600), limit) == OVER_LIMIT
     assert payout_kind(payout("instant", "standard", amount=400), limit) == SELLER_OWES
+
+
+def test_the_page_counts_faults_by_kind_and_never_names_their_payments() -> None:
+    page = render(report())
+    assert '<code>return</code></td><td class="num">2</td>' in page
+    assert '>3</div><div class="sub">from the Fault Manifest' in page
+    assert "cause_code" not in NightReport.model_fields  # nothing more to show
+
+
+def test_dates_do_not_follow_the_locale() -> None:
+    assert when(datetime(2026, 11, 4, 5, 0, tzinfo=UTC)) == "Wed 4 Nov 2026, 00:00 EST"
+    assert day(date(2026, 9, 7)) == "Mon 7 Sep 2026"
+
+
+def test_a_report_is_in_one_currency() -> None:
+    row = report().return_exceptions[0].model_copy(update={"currency": "USDC"})
+    with pytest.raises(ValidationError, match="a Night is in USD"):
+        NightReport.model_validate(
+            report().model_dump() | {"return_exceptions": [row.model_dump()]}
+        )

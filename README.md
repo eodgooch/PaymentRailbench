@@ -442,6 +442,7 @@ writes a static HTML report to `build/night/index.html`:
 ```sh
 make dev                 # or just Postgres: docker compose up --detach --wait postgres
 make night               # SEED=2026 by default; PAYOUTS=n for a smaller Night; KEEP=1 keeps its database
+                         # (kept with synchronous_commit off: fine to look at, not to keep data in)
 ```
 
 The Night is a Scenario generated from the seed (`railbench.night.generate`;
@@ -461,12 +462,16 @@ replays its Inbox into a second one.
 The page has three sections:
 
 - **Night summary**: the seed and commit, the Auction Close, Payouts by kind (paid, still
-  waiting), Payments by Rail and how they ended, the Banking Days covered, and every Fault
-  from the Fault Manifest with its true root cause;
+  waiting), Payments by Rail and how they ended, the Banking Days covered, and how many
+  Faults of each kind were injected (counts only: which Payment each hit, and its root
+  cause, stay in the Fault Manifest, `reports/manifests/night-<seed>.json`, which the
+  triage agent is scored against and the page never shows);
 - **Ledger checks**: the property tests' own invariants (`railbench.scenarios.checks`, one
   definition for both), each pass or fail with its numbers: every Transaction balances per
-  currency, Clearing Accounts net to zero once settled, every deficit a Return left is in
-  Recovery Receivable, and replaying the Inbox reproduces the Ledger;
+  currency; nothing is left in flight and every Clearing Account nets to zero, Payment by
+  Payment; no Customer Balance is left short, whatever the cause, but for a buyer's pulls
+  still in flight, with Return deficits in Recovery Receivable; and replaying the Inbox
+  reproduces the Ledger;
 - **Exception Queue**: the open Breaks, largest exposure first, then oldest, with type,
   exposure, age (to the Night's end) and the Payment and Customer each concerns, and the
   return exceptions beside it.
@@ -475,9 +480,9 @@ The page is self-contained (inline CSS, no script, nothing fetched), escaped, an
 bank account numbers. The same seed and commit give a byte-identical page (tested), since
 nothing on it reads the wall clock. `make night` exits non-zero if a Ledger check fails;
 open Breaks are what a Night is for and don't fail it. It takes about a minute locally;
-CI runs it in a job beside the checks and keeps the page and the Fault Manifest as the
-`night-report` artifact. The triage agent's ranked list and the eval table join the report
-in M2 (#16, #19).
+CI runs it in a job beside the checks and keeps the page as the `night-report` artifact,
+and the Fault Manifest apart, as `night-fault-manifest`. The triage agent's ranked list
+and the eval table join the report in M2 (#16, #19).
 
 ## Scenarios and delivery Faults
 

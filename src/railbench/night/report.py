@@ -1,9 +1,13 @@
 """What the Night's report says (SPEC §9, ADR 0018), built from a finished run.
 
-`build_report` is pure: it reads the run's `ledger_summary`, its Fault Manifest, the Ledger
-checks and the open Breaks, and returns a `NightReport` of plain values in a fixed order,
-so the same Night gives the same report. Customers appear by ID and fictional name, and
-amounts stay integers in Minor Units until the page writes them out.
+`build_report` is pure: it reads a finished `NightOutcome` (the run's `ledger_summary`, its
+Fault Manifest, the Ledger checks and the open Breaks) and returns a `NightReport` of plain
+values in a fixed order, so the same Night gives the same report. Customers appear by ID
+and fictional name, and amounts stay integers in Minor Units until the page writes them
+out. Of the Fault Manifest, the report keeps only how many Faults of each kind were
+injected: the page is published (#13) and the triage agent is scored against the manifest
+(#19), so which Payment each Fault hit, and its root cause, stay in the manifest's own file.
+A Night is in one currency; the report refuses amounts in any other.
 
 The report has three sections now: the Night summary, the Ledger checks and the Exception
 Queue (with the return exceptions beside it, ADR 0015). The triage agent's ranked list
@@ -11,11 +15,12 @@ Queue (with the return exceptions beside it, ADR 0015). The triage agent's ranke
 """
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from railbench.marketplace.model import payout_key
 from railbench.payments.accounts import customer_of
@@ -23,7 +28,7 @@ from railbench.reconciliation.model import Break
 from railbench.scenarios.checks import Check
 from railbench.scenarios.manifest import Manifest
 from railbench.scenarios.model import Scenario
-from railbench.scenarios.summary import Summary
+from railbench.scenarios.summary import Summary, payment_states
 
 
 class _Value(BaseModel):
@@ -49,16 +54,6 @@ class PaymentRow(_Value):
     payments: int
     amount: int
     states: tuple[tuple[str, int], ...]
-
-
-class FaultRow(_Value):
-    """One Fault from the Fault Manifest, with its true root cause."""
-
-    fault_id: str
-    kind: str
-    cause_code: str
-    payment: str
-    root_cause: str
 
 
 class ReturnExceptionRow(_Value):
@@ -101,10 +96,24 @@ class NightReport(_Value):
     fees: int
     payouts: tuple[PayoutRow, ...]
     payments: tuple[PaymentRow, ...]
-    faults: tuple[FaultRow, ...]
+    # How many Faults of each kind the Fault Manifest lists, by kind.
+    fault_counts: tuple[tuple[str, int], ...]
     return_exceptions: tuple[ReturnExceptionRow, ...]
     checks: tuple[Check, ...]
     queue: tuple[QueueRow, ...]
+
+    @model_validator(mode="after")
+    def _one_currency(self) -> Self:
+        others = {row.currency for row in self.queue} | {
+            row.currency for row in self.return_exceptions
+        }
+        if others - {self.currency}:
+            raise ValueError(f"a Night is in {self.currency}, not also {sorted(others)}")
+        return self
+
+    @property
+    def faults(self) -> int:
+        return sum(count for _, count in self.fault_counts)
 
     @property
     def passed(self) -> bool:
@@ -113,33 +122,42 @@ class NightReport(_Value):
         return all(check.passed for check in self.checks)
 
 
-def build_report(
-    scenario: Scenario,
-    seed: int,
-    commit: str | None,
-    summary: Summary,
-    manifest: Manifest,
-    checks: Iterable[Check],
-    open_breaks: Iterable[Break],
-    end: datetime,
-) -> NightReport:
-    """The report of `scenario` run with `seed`, ended at `end`."""
+@dataclass(frozen=True)
+class NightOutcome:
+    """What a finished Night left: its Scenario and seed, the commit it ran at, the
+    Ledger's summary, the Fault Manifest, the Ledger checks, the open Breaks in Exception
+    Queue order, and the moment it ended (what every age counts to)."""
+
+    scenario: Scenario
+    seed: int
+    commit: str | None
+    summary: Summary
+    manifest: Manifest
+    checks: Sequence[Check]
+    open_breaks: Sequence[Break]
+    end: datetime
+
+
+def build_report(outcome: NightOutcome) -> NightReport:
+    """The report of a finished Night."""
+    summary = outcome.summary
     [(auction_id, close)] = summary["auction_closes"].items()
-    names = {c.account(close["currency"]): c.name for c in scenario.customers}
-    plan_names = {plan.idempotency_key: name for name, plan in scenario.plans(seed).items()}
+    names = {c.account(close["currency"]): c.name for c in outcome.scenario.customers}
+    plans = outcome.scenario.plans(outcome.seed)
+    plan_names = {plan.idempotency_key: name for name, plan in plans.items()}
     lots = close["lots"].values()
+    # The summary names each Settlement Report `<provider>:<report date>`.
+    report_days = {
+        date.fromisoformat(key.rsplit(":", 1)[1]) for key in summary["settlement_reports"]
+    }
     return NightReport(
-        seed=seed,
-        commit=commit,
-        start=scenario.start,
+        seed=outcome.seed,
+        commit=outcome.commit,
+        start=outcome.scenario.start,
         auction_closed_at=datetime.fromisoformat(close["closed_at"]),
-        end=end,
+        end=outcome.end,
         currency=close["currency"],
-        banking_days=tuple(
-            sorted(
-                {date.fromisoformat(key.split(":")[-1]) for key in summary["settlement_reports"]}
-            )
-        ),
+        banking_days=tuple(sorted(report_days)),
         reconciled_days=len(summary["reconciliation"]["runs"]),
         customers=len({code for lot in lots for code in (lot["buyer"], lot["seller"])}),
         lots=len(close["lots"]),
@@ -147,16 +165,7 @@ def build_report(
         fees=sum(lot["fee"] for lot in lots),
         payouts=_payouts(auction_id, close, summary["payments"]),
         payments=_payments(summary["payments"]),
-        faults=tuple(
-            FaultRow(
-                fault_id=fault.fault_id,
-                kind=fault.kind,
-                cause_code=fault.cause_code,
-                payment=fault.payment,
-                root_cause=fault.root_cause,
-            )
-            for fault in sorted(manifest.faults, key=lambda f: (f.kind, f.fault_id, f.payment))
-        ),
+        fault_counts=tuple(sorted(Counter(f.kind for f in outcome.manifest.faults).items())),
         return_exceptions=tuple(
             sorted(
                 (
@@ -175,13 +184,12 @@ def build_report(
                 key=lambda row: (-row.exposure, row.effective_at, row.customer),
             )
         ),
-        checks=tuple(checks),
-        queue=tuple(_queue_row(b, summary["payments"], plan_names, names) for b in open_breaks),
+        checks=tuple(outcome.checks),
+        queue=tuple(
+            _queue_row(open_break, summary["payments"], plan_names, names)
+            for open_break in outcome.open_breaks
+        ),
     )
-
-
-def _states(payment: dict[str, Any]) -> list[str]:
-    return [step["state"] for step in payment["transitions"]]
 
 
 INSTANT = "Instant Payout"
@@ -217,7 +225,7 @@ def _payouts(
         kind = payout_kind(payout, close["instant_payout_limit"])
         rail = "rtp" if kind == INSTANT else "ach"
         sent = payments.get(payout_key(auction_id, account, rail))
-        paid = sent is not None and "settled" in _states(sent)
+        paid = sent is not None and "settled" in payment_states(sent)
         waiting = rail == "ach" and all(step["step"] != "released" for step in payout["steps"])
         groups.setdefault(kind, []).append((payout["amount"], paid, waiting))
     return tuple(
@@ -239,14 +247,14 @@ def _payments(payments: dict[str, Any]) -> tuple[PaymentRow, ...]:
     for payment in payments.values():
         groups.setdefault((payment["rail"], payment["direction"]), []).append(payment)
     rows = []
-    for (rail, direction), found in sorted(groups.items()):
-        ended = Counter(_states(p)[-1] for p in found)
+    for (rail, direction), grouped in sorted(groups.items()):
+        ended = Counter(payment_states(p)[-1] for p in grouped)
         rows.append(
             PaymentRow(
                 rail=rail.upper(),
                 direction=direction,
-                payments=len(found),
-                amount=sum(p["amount"] for p in found),
+                payments=len(grouped),
+                amount=sum(p["amount"] for p in grouped),
                 states=tuple(sorted(ended.items())),
             )
         )
@@ -254,23 +262,23 @@ def _payments(payments: dict[str, Any]) -> tuple[PaymentRow, ...]:
 
 
 def _queue_row(
-    found: Break,
+    open_break: Break,
     payments: dict[str, Any],
     plan_names: dict[str, str],
     names: dict[str, str],
 ) -> QueueRow:
-    key = found.facts.get("idempotency_key")
+    key = open_break.facts.get("idempotency_key")
     payment = payments.get(key) if isinstance(key, str) else None
     account = None if payment is None else payment["customer_account"]
     return QueueRow(
-        break_id=found.id,
-        break_type=found.break_type.value,
-        banking_day=found.banking_day,
-        exposure=found.exposure,
-        currency=found.currency,
-        age_seconds=found.age_seconds,
+        break_id=open_break.id,
+        break_type=open_break.break_type.value,
+        banking_day=open_break.banking_day,
+        exposure=open_break.exposure,
+        currency=open_break.currency,
+        age_seconds=open_break.age_seconds,
         payment=plan_names.get(key) if isinstance(key, str) else None,
         customer=None if account is None else customer_of(account),
         customer_name=None if account is None else names.get(account),
-        detail=str(found.facts.get("detail", "")),
+        detail=str(open_break.facts.get("detail", "")),
     )

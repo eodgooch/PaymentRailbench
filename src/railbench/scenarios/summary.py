@@ -60,6 +60,11 @@ from railbench.reconciliation.tables import runs
 Summary = dict[str, Any]
 
 
+def payment_states(payment: dict[str, Any]) -> list[str]:
+    """A summarised Payment's states, in the order it reached them."""
+    return [step["state"] for step in payment["transitions"]]
+
+
 def ledger_summary(engine: Engine, accounts_in_scope: Collection[str] | None = None) -> Summary:
     with engine.connect() as connection:
         return _Summariser(connection, accounts_in_scope).summary()

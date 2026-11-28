@@ -6,8 +6,9 @@ from typing import Any
 
 from railbench.ledger.model import Balances
 from railbench.scenarios.checks import (
+    clearing_accounts_hold_what_is_in_flight,
     clearing_accounts_net_to_zero,
-    deficits_are_in_recovery_receivable,
+    no_customer_balance_is_short,
     replay_reproduces_the_ledger,
     transactions_balance,
 )
@@ -47,7 +48,12 @@ def payment(
         "amount": amount,
         "transitions": [{"state": state} for state in states],
         "return_exceptions": [
-            {"customer_account": customer, "recovery_account": RECOVERY, "exposure": exposure}
+            {
+                "customer_account": customer,
+                "recovery_account": RECOVERY,
+                "currency": "USD",
+                "exposure": exposure,
+            }
             for exposure in exposures
         ],
     }
@@ -74,8 +80,11 @@ def test_balanced_transactions_pass_and_an_unbalanced_one_is_named() -> None:
     assert check.failures == ("t2: USD off by 1",)
 
 
-def test_a_clearing_account_holds_exactly_what_is_still_in_flight() -> None:
-    # A pull submitted (Clearing debited) and settled (swept to Bank Cash): nets to zero.
+SETTLED = ("created", "submitted", "settled")
+
+
+def test_a_settled_pull_leaves_its_clearing_account_at_zero() -> None:
+    # Submitted (Clearing debited), then settled and swept to Bank Cash.
     settled = summary(
         {
             "p1/pending": transaction(
@@ -83,11 +92,14 @@ def test_a_clearing_account_holds_exactly_what_is_still_in_flight() -> None:
             ),
             "p1/sweep": transaction(("bank-cash:usd", 500), (CLEARING, -500)),
         },
-        {"p1": payment("pull", 500, "created", "submitted", "settled")},
+        {"p1": payment("pull", 500, *SETTLED)},
     )
     assert clearing_accounts_net_to_zero(settled).passed
+    assert clearing_accounts_hold_what_is_in_flight(settled).passed
 
-    # A pull still submitted holds its amount; an ACH push in flight holds minus its amount.
+
+def test_a_payment_in_flight_is_held_but_fails_the_end_of_run_check() -> None:
+    # A pull submitted holds its amount; an ACH push submitted holds minus its amount.
     in_flight = summary(
         {
             "p1/pending": transaction((CLEARING, 500), (CUSTOMER, -500), pending=True),
@@ -98,18 +110,38 @@ def test_a_clearing_account_holds_exactly_what_is_still_in_flight() -> None:
             "p2": payment("push", 200, "created", "submitted"),
         },
     )
-    check = clearing_accounts_net_to_zero(in_flight)
-    assert check.passed
-    assert "in flight" in check.detail
-
-    # Money left in a Clearing Account with nothing in flight is a failure.
-    stuck = summary(
-        {"p1/pending": transaction((CLEARING, 500), (CUSTOMER, -500), pending=True, settled=True)},
-        {"p1": payment("pull", 500, "created", "submitted", "settled")},
+    held = clearing_accounts_hold_what_is_in_flight(in_flight)
+    assert held.passed, held.failures
+    assert "2 Payments in flight" in held.detail
+    ended = clearing_accounts_net_to_zero(in_flight)
+    assert ended.failures == (
+        "p1: still in flight",
+        "p2: still in flight",
+        f"{CLEARING}: at 300, not zero",
     )
-    check = clearing_accounts_net_to_zero(stuck)
-    assert not check.passed
-    assert check.failures == (f"{CLEARING}: 500, expected 0",)
+
+
+def test_two_wrong_payments_cannot_cancel_out() -> None:
+    # Each leaves 500 the wrong way in the Clearing Account; the account sums to zero.
+    wrong = summary(
+        {
+            "p1/pending": transaction((CLEARING, 500), (CUSTOMER, -500), settled=True),
+            "p2/pending": transaction((CUSTOMER, 500), (CLEARING, -500), settled=True),
+        },
+        {"p1": payment("pull", 500, *SETTLED), "p2": payment("push", 500, *SETTLED)},
+    )
+    check = clearing_accounts_net_to_zero(wrong)
+    assert check.failures == (
+        "p1: holds 500, has 0 in flight",
+        "p2: holds -500, has 0 in flight",
+    )
+    assert not clearing_accounts_hold_what_is_in_flight(wrong).passed
+
+
+def test_a_clearing_entry_that_is_no_payments_fails() -> None:
+    stray = summary({"manual": transaction((CLEARING, 5), ("bank-cash:usd", -5))})
+    check = clearing_accounts_hold_what_is_in_flight(stray)
+    assert check.failures == (f"no Payment's: manual: 5 in {CLEARING}",)
 
 
 def balances(posted: int, unsettled_outflows: int = 0) -> Balances:
@@ -128,49 +160,61 @@ def balances(posted: int, unsettled_outflows: int = 0) -> Balances:
 
 
 RETURNED = ("created", "submitted", "settled", "returned")
+SELLER = "customer:c-otto:usd"
+
+
+def spent(amount: int) -> Any:
+    """A purchase from the seller, so both Customer Balances are in the summary."""
+    return {"lot": transaction((CUSTOMER, amount), (SELLER, -amount))}
 
 
 def test_a_returns_deficit_is_in_recovery_receivable() -> None:
     # Spent 800 of a 500 pull, which was returned: 300 moved to Recovery Receivable.
-    returned = summary({}, {"p1": payment("pull", 500, *RETURNED, exposures=(300,))})
-    check = deficits_are_in_recovery_receivable(
-        returned, {CUSTOMER: balances(0), RECOVERY: balances(300)}.__getitem__
-    )
+    returned = summary(spent(800), {"p1": payment("pull", 500, *RETURNED, exposures=(300,))})
+    lookup = {CUSTOMER: balances(0), SELLER: balances(800), RECOVERY: balances(300)}
+    check = no_customer_balance_is_short(returned, lookup.__getitem__)
     assert check.passed, check.failures
     assert check.detail == (
-        "1 Customer Balances had a pull returned; 1 return exceptions moved 3.00 USD to 1 "
-        "Recovery Receivables"
+        "2 Customer Balances, none short but for buyers' pulls in flight; 1 return "
+        "exceptions moved 3.00 USD to 1 Recovery Receivables"
     )
 
     # The deficit left in the Customer Balance.
-    check = deficits_are_in_recovery_receivable(
-        returned, {CUSTOMER: balances(-300), RECOVERY: balances(300)}.__getitem__
-    )
-    assert not check.passed
-    assert check.failures == (f"{CUSTOMER}: -300 after a Return",)
+    lookup[CUSTOMER] = balances(-300)
+    check = no_customer_balance_is_short(returned, lookup.__getitem__)
+    assert check.failures == (f"{CUSTOMER}: short 300, with 0 in pulls in flight",)
 
     # A Recovery Receivable that doesn't hold what its return exceptions say.
-    check = deficits_are_in_recovery_receivable(
-        returned, {CUSTOMER: balances(0), RECOVERY: balances(800)}.__getitem__
-    )
+    lookup[CUSTOMER], lookup[RECOVERY] = balances(0), balances(800)
+    check = no_customer_balance_is_short(returned, lookup.__getitem__)
     assert check.failures == (f"{RECOVERY}: 800, return exceptions say 300",)
 
 
+def test_any_short_customer_balance_fails_whatever_made_it_short() -> None:
+    # A seller short with no Return at all (say, money taken back after a Payout went out).
+    found = summary(spent(100), {})
+    lookup = {CUSTOMER: balances(0), SELLER: balances(-40)}
+    check = no_customer_balance_is_short(found, lookup.__getitem__)
+    assert check.failures == (f"{SELLER}: short 40, with 0 in pulls in flight",)
+
+
 def test_an_unsettled_outflow_counts_against_the_customer_balance() -> None:
-    returned = summary({}, {"p1": payment("pull", 100, *RETURNED)})
-    lookup = {CUSTOMER: balances(400, unsettled_outflows=400)}
-    assert deficits_are_in_recovery_receivable(returned, lookup.__getitem__).passed
-    lookup = {CUSTOMER: balances(400, unsettled_outflows=500)}
-    check = deficits_are_in_recovery_receivable(returned, lookup.__getitem__)
-    assert check.failures == (f"{CUSTOMER}: -100 after a Return",)
+    found = summary(spent(100), {})
+    lookup = {CUSTOMER: balances(400, unsettled_outflows=400), SELLER: balances(0)}
+    assert no_customer_balance_is_short(found, lookup.__getitem__).passed
+    lookup[CUSTOMER] = balances(400, unsettled_outflows=500)
+    check = no_customer_balance_is_short(found, lookup.__getitem__)
+    assert check.failures == (f"{CUSTOMER}: short 100, with 0 in pulls in flight",)
 
 
-def test_a_customer_balance_never_returned_is_not_asked_about() -> None:
-    # A buyer whose pull is still in flight is short until it settles: not a Return's doing.
-    found = summary({}, {"p1": payment("pull", 100, "created", "submitted")})
-    nothing: dict[str, Balances] = {}
-    check = deficits_are_in_recovery_receivable(found, nothing.__getitem__)
-    assert check.passed
+def test_a_buyer_short_by_no_more_than_their_pulls_in_flight_is_fine() -> None:
+    # Bought 100 at the close; their 100 pull is submitted but not settled.
+    found = summary(spent(100), {"p1": payment("pull", 100, "created", "submitted")})
+    lookup = {CUSTOMER: balances(-100), SELLER: balances(100)}
+    assert no_customer_balance_is_short(found, lookup.__getitem__).passed
+    lookup[CUSTOMER] = balances(-150)
+    check = no_customer_balance_is_short(found, lookup.__getitem__)
+    assert check.failures == (f"{CUSTOMER}: short 150, with 100 in pulls in flight",)
 
 
 def test_a_replay_that_differs_is_named_by_section() -> None:
@@ -178,5 +222,15 @@ def test_a_replay_that_differs_is_named_by_section() -> None:
     assert replay_reproduces_the_ledger(original, dict(original)).passed
 
     check = replay_reproduces_the_ledger(original, {**original, "payments": {"p": 2}})
-    assert not check.passed
-    assert check.failures == ("payments: 1 of 1 differ",)
+    assert check.failures == ("payments: 1 of 1 differ: p",)
+
+
+def test_a_replay_that_differs_names_the_rows_and_fields() -> None:
+    original = {"transactions": {f"t{n}": {"amount": n, "actor": "a"} for n in range(8)}}
+    replayed = {"transactions": {f"t{n}": {"amount": n, "actor": "b"} for n in range(1, 8)}}
+    replayed["transactions"]["t9"] = {"amount": 9, "actor": "b"}
+    [failure] = replay_reproduces_the_ledger(original, replayed).failures
+    assert failure == (
+        "transactions: 9 of 9 differ: t0 missing from the replay; t1 (actor); t2 (actor); "
+        "t3 (actor); t4 (actor); and 4 more"
+    )
