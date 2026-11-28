@@ -360,6 +360,65 @@ after its day closed is booked that way (`scenarios/provider-adjustment-on-a-clo
 and a person posting one sets it on the Transaction or Reversal. A Scenario can close days
 (`daily_closes`), and replaying the Ledger records each close at the moment it was recorded.
 
+## The read-only MCP server
+
+An operator, or Claude Desktop or Claude Code, can ask in plain language where a discrepancy
+came from: the MCP server (SPEC §7.2, ADR 0001, ADR 0017) offers three tools over stdio, all
+read-only, with no free-form SQL:
+
+| Tool | Answers |
+|---|---|
+| `trace_payment(payment_id)` | the Payment, then its Inbox events (by receipt, with what applying each did), its state changes and the Entries booked for it, in order |
+| `explain_balance(account, effective_at, known_at?)` | an Account's Posted, Pending, held and Available balances as known at `known_at` (default now), and every Entry and Hold they're made of |
+| `explain_break(break_id)` | a Break's type, exposure, age and status, its facts, every evidence row in full, the Payments it concerns and its related Breaks |
+
+Money is integer Minor Units beside its currency, times are ISO 8601 UTC, Customers appear by
+ID, and no bank account number leaves the server: any run of 8 to 17 digits in any string is
+cut to `****` and its last four. The server logs in as `railbench_readonly` (migration 0012),
+which has `SELECT` on the Ledger's side and nothing else, no access at all to the Simulator's
+schema (it holds the Fault Manifest), and read-only sessions. It connects with its own
+`LEDGER_READONLY_DATABASE_URL`, never `DATABASE_URL`, and refuses to start on a user that
+could write anything.
+
+To try it on a Night, start the stack (which sets the role's development password,
+`LEDGER_READONLY_PASSWORD`, default `railbench_readonly`), run a Scenario and keep its
+database:
+
+```sh
+make dev
+make scenario SCENARIO=scenarios/settlement-report-faults.yaml KEEP=1   # prints "Kept database scenario_…"
+```
+
+then register the server with your MCP client, pointing it at that database (or at
+`railbench` for `make dev`'s own). Claude Code:
+
+```sh
+claude mcp add --transport stdio \
+  --env LEDGER_READONLY_DATABASE_URL=postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/scenario_… \
+  railbench -- uv --directory /path/to/PaymentRailbench run python -m railbench.mcp_server
+```
+
+Claude Desktop (`claude_desktop_config.json`, under Settings → Developer → Edit Config):
+
+```json
+{
+  "mcpServers": {
+    "railbench": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/PaymentRailbench", "run", "python", "-m", "railbench.mcp_server"],
+      "env": {
+        "LEDGER_READONLY_DATABASE_URL": "postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/scenario_…"
+      }
+    }
+  }
+}
+```
+
+Then ask, say, "why is Break brk_… open, and which Payment is it about?". `make mcp` runs the
+same server in the foreground (it speaks MCP on stdin and stdout, so it's for a client, not a
+person). Outside development, give the role a password of your own (`ALTER ROLE
+railbench_readonly PASSWORD …`) and keep it out of the repository, like every other secret.
+
 ## Scenarios and delivery Faults
 
 A **Scenario** is a named, seeded YAML file of Customers, ACH pulls, Auction Closes and
@@ -429,6 +488,10 @@ recorded), reproduces the Ledger exactly, Recorded Times included.
   and resolutions; served by the Ledger API
 - `src/railbench/daily_close`: closing a Banking Day (the rules are pure) and its CLI; the
   Journal's side, closed days and where a correction goes, is `ledger/closed_days.py`
+- `src/railbench/mcp_server`: the read-only MCP server: its tools (`tools.py`, functions
+  over a read-only connection), the views they return (`views.py`, where account numbers are
+  masked) and the server (`server.py`); the reads it shares with the Ledger are
+  `ledger/reads.py` and `reconciliation/reads.py`
 - `src/railbench/simulator`: the Simulator, a separate service (ADR 0005), with ACH and RTP,
   scripted endings, delivery Faults, and Settlement Reports with their Faults
 - `src/railbench/scenarios`: Scenario files, the runner and CLI, the Fault Manifest, the
@@ -441,7 +504,8 @@ recorded), reproduces the Ledger exactly, Recorded Times included.
   its plans, delivery Faults and the Fault Manifest; `0007` pushes and RTP, and the
   `marketplace` schema; `0008` Returns and return exceptions; `0009` Settlement Reports,
   their lines and Provider Adjustments; `0010` Reconciliation runs, Breaks, their evidence
-  and resolutions; `0011` Daily Closes, `relates_to_day` and the closed-day triggers.
+  and resolutions; `0011` Daily Closes, `relates_to_day` and the closed-day triggers;
+  `0012` the read-only role `railbench_readonly`.
 
 Nothing reads the system time directly: code takes a `Clock` (`WallClock` by default,
 `ManualClock` in tests and Scenarios), and a ruff rule bans `datetime.now()` and friends
