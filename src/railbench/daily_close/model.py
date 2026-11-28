@@ -1,11 +1,11 @@
 """What Daily Close accepts and returns (SPEC §3.4, ADR 0016)."""
 
 from datetime import date, datetime
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
-from railbench.ledger.model import NonEmpty
+from railbench.ledger.model import NonEmpty, Reason
 from railbench.reconciliation.model import DayStatus
 
 
@@ -27,7 +27,7 @@ class Override(_Value):
     """Closing a day despite Reconciliation (not reconciled, or open Breaks above the
     threshold), and why."""
 
-    reason: Annotated[str, Field(min_length=1, max_length=1000)]
+    reason: Reason
 
     @model_validator(mode="after")
     def _not_blank(self) -> Self:
@@ -50,3 +50,11 @@ class DailyClose(NewDailyClose):
     threshold_cents: int
     reconciliation: list[DayStatus]
     recorded_at: datetime
+
+
+class Closed(_Value):
+    """The outcome of closing a day. `replayed` is true when it was already closed by the
+    same close, and `close` is that original (as the Journal's `Posted`)."""
+
+    close: DailyClose
+    replayed: bool

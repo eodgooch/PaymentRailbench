@@ -52,7 +52,7 @@ from typing import Annotated, Literal, Self
 import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from railbench.ledger.model import BIGINT_MAX
+from railbench.ledger.model import BIGINT_MAX, Reason
 from railbench.marketplace.model import payout_key
 from railbench.marketplace.service import seller_fee
 from railbench.payments.accounts import customer_balance_account
@@ -155,7 +155,7 @@ class ScenarioDailyClose(_Strict):
     day: date
     at: timedelta
     operator: Slug
-    override: Annotated[str, Field(min_length=1, max_length=1000)] | None = None
+    override: Reason | None = None
 
 
 class _OnPayment(_Strict):

@@ -2,14 +2,14 @@
 where a correction meant for a closed day takes effect, and whether a day may be closed."""
 
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import pytest
 
-from railbench.common.calendar import banking_day_starts
+from railbench.common.calendar import banking_day_starts, new_york_date
 from railbench.daily_close.rules import close_refusal
 from railbench.ledger.closed_days import (
     Placement,
-    banking_day_of,
     day_key,
     next_open_day,
     place,
@@ -26,9 +26,9 @@ THURSDAY, FRIDAY, TUESDAY, WEDNESDAY = (
 
 def test_a_moment_falls_in_its_new_york_day() -> None:
     # 23:30 New York on Friday is already Saturday in UTC.
-    assert banking_day_of(datetime(2026, 9, 5, 3, 30, tzinfo=UTC)) == FRIDAY
-    assert banking_day_of(banking_day_starts(TUESDAY)) == TUESDAY
-    assert banking_day_of(banking_day_starts(TUESDAY) - timedelta(microseconds=1)) == date(
+    assert new_york_date(datetime(2026, 9, 5, 3, 30, tzinfo=UTC)) == FRIDAY
+    assert new_york_date(banking_day_starts(TUESDAY)) == TUESDAY
+    assert new_york_date(banking_day_starts(TUESDAY) - timedelta(microseconds=1)) == date(
         2026, 9, 7
     )
 
@@ -93,15 +93,22 @@ def status(
     )
 
 
+def refusal(*args: Any, **kwargs: Any) -> str:
+    """Why `close_refusal` refuses, failing the test when it doesn't."""
+    found = close_refusal(*args, **kwargs)
+    assert found is not None
+    return found
+
+
 def test_a_reconciled_day_with_no_open_breaks_may_close() -> None:
-    assert close_refusal(TUESDAY, NOW, [status()], threshold_cents=0, override=False) == ""
+    assert close_refusal(TUESDAY, NOW, [status()], threshold_cents=0, override=False) is None
 
 
 def test_open_exposure_up_to_the_threshold_may_close_and_above_it_may_not() -> None:
     at = {"USD": 500}
 
-    assert close_refusal(TUESDAY, NOW, [status(open_exposure=at)], 500, override=False) == ""
-    refused = close_refusal(TUESDAY, NOW, [status(open_exposure=at)], 499, override=False)
+    assert close_refusal(TUESDAY, NOW, [status(open_exposure=at)], 500, override=False) is None
+    refused = refusal(TUESDAY, NOW, [status(open_exposure=at)], 499, override=False)
     assert "500 USD" in refused
     assert "threshold" in refused
 
@@ -109,13 +116,13 @@ def test_open_exposure_up_to_the_threshold_may_close_and_above_it_may_not() -> N
 def test_the_threshold_is_in_cents_so_another_currencys_open_exposure_always_blocks() -> None:
     usdc = status(open_exposure={"USDC": 1})
 
-    assert "USDC" in close_refusal(TUESDAY, NOW, [usdc], 10_000, override=False)
+    assert "USDC" in refusal(TUESDAY, NOW, [usdc], 10_000, override=False)
 
 
 def test_every_provider_must_have_reconciled_the_day() -> None:
     other = status().model_copy(update={"provider": "other", "reconciled": False})
 
-    refused = close_refusal(TUESDAY, NOW, [status(), other], 0, override=False)
+    refused = refusal(TUESDAY, NOW, [status(), other], 0, override=False)
 
     assert "other" in refused
     assert "not reconciled" in refused
@@ -124,14 +131,14 @@ def test_every_provider_must_have_reconciled_the_day() -> None:
 def test_an_override_closes_a_day_over_the_threshold_or_not_reconciled() -> None:
     over = status(reconciled=False, open_exposure={"USD": 10_000})
 
-    assert close_refusal(TUESDAY, NOW, [over], 0, override=True) == ""
+    assert close_refusal(TUESDAY, NOW, [over], 0, override=True) is None
 
 
 @pytest.mark.parametrize("override", [False, True])
 def test_no_override_closes_a_day_that_is_not_a_banking_day(override: bool) -> None:
     labor_day = date(2026, 9, 7)
 
-    refused = close_refusal(labor_day, NOW, [status(labor_day)], 0, override=override)
+    refused = refusal(labor_day, NOW, [status(labor_day)], 0, override=override)
 
     assert "not a Banking Day" in refused
 
@@ -140,7 +147,7 @@ def test_no_override_closes_a_day_that_is_not_a_banking_day(override: bool) -> N
 def test_no_override_closes_a_day_before_it_has_ended(override: bool) -> None:
     during = banking_day_starts(WEDNESDAY) - timedelta(seconds=1)
 
-    refused = close_refusal(TUESDAY, during, [status()], 0, override=override)
+    refused = refusal(TUESDAY, during, [status()], 0, override=override)
 
     assert "hasn't ended" in refused
-    assert close_refusal(TUESDAY, banking_day_starts(WEDNESDAY), [status()], 0, override) == ""
+    assert close_refusal(TUESDAY, banking_day_starts(WEDNESDAY), [status()], 0, override) is None

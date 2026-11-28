@@ -27,7 +27,7 @@ from datetime import date, datetime
 from sqlalchemy import Connection, select
 
 from railbench.common.calendar import banking_day_starts, new_york_date, next_banking_day
-from railbench.common.locks import LockSpace, lock_shared
+from railbench.common.locks import LockSpace, lock_exact
 from railbench.ledger.tables import daily_closes
 
 EPOCH = date(1970, 1, 1)
@@ -40,11 +40,6 @@ class Placement:
 
     effective_at: datetime
     relates_to_day: date | None
-
-
-def banking_day_of(moment: datetime) -> date:
-    """The day `moment` falls in, for Daily Close: its date in New York."""
-    return new_york_date(moment)
 
 
 def day_key(day: date) -> int:
@@ -63,7 +58,7 @@ def next_open_day(day: date, closed: Collection[date]) -> date:
 
 def place(moment: datetime, closed: Collection[date]) -> Placement:
     """Where a correction meant for `moment` takes effect, given the closed days."""
-    day = banking_day_of(moment)
+    day = new_york_date(moment)
     if day not in closed:
         return Placement(moment, relates_to_day=None)
     return Placement(banking_day_starts(next_open_day(day, closed)), relates_to_day=day)
@@ -78,7 +73,7 @@ def hold_open(connection: Connection, days: Iterable[date]) -> set[date]:
     commit, so an open day stays open until this transaction ends."""
     wanted = sorted(set(days))
     for day in wanted:
-        lock_shared(connection, LockSpace.DAILY_CLOSE, day_key(day))
+        lock_exact(connection, LockSpace.DAILY_CLOSE, day_key(day), shared=True)
     if not wanted:
         return set()
     return set(
@@ -96,11 +91,11 @@ def placement(connection: Connection, moment: datetime) -> Placement:
     """`place(moment)` against the closed days as they stand, holding the day it falls in and
     the day it's placed in open (shared locks) until the transaction ends, so a close can't
     commit between choosing the day and writing into it."""
-    day = banking_day_of(moment)
+    day = new_york_date(moment)
     if not hold_open(connection, [day]):
         return Placement(moment, relates_to_day=None)
     placed = place(moment, closed_days(connection))
     # A close of the day chosen may have committed since the read; then choose again.
-    while hold_open(connection, [banking_day_of(placed.effective_at)]):
+    while hold_open(connection, [new_york_date(placed.effective_at)]):
         placed = place(moment, closed_days(connection))
     return placed

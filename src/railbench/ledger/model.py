@@ -21,6 +21,9 @@ AccountCode = Annotated[
 ]
 IdempotencyKey = Annotated[str, Field(min_length=1, max_length=200)]
 NonEmpty = Annotated[str, Field(min_length=1, max_length=200)]
+# Why a person did something the rules wouldn't do on their own: resolved a Break, closed a
+# Banking Day with an override.
+Reason = Annotated[str, Field(min_length=1, max_length=1000)]
 
 
 def _not_zero(amount: int) -> int:

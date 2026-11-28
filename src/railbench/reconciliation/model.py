@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from railbench.ledger.model import NonEmpty
+from railbench.ledger.model import NonEmpty, Reason
 from railbench.reconciliation.matching import BreakType
 
 
@@ -49,7 +49,7 @@ class NewResolution(_Value):
 
     actor: Resolver
     correcting_transaction_id: Annotated[int, Field(strict=True, gt=0)] | None = None
-    reason: Annotated[str, Field(min_length=1, max_length=1000)] | None = None
+    reason: Reason | None = None
 
     @model_validator(mode="after")
     def _exactly_one(self) -> Self:

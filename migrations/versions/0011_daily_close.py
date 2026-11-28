@@ -7,7 +7,8 @@
   each Provider's Reconciliation of the day as it stood then, and when. A day closes only
   once it has ended in New York, and only a weekday (the Fed holidays are checked in code).
 - `ledger.transactions.relates_to_day`: the closed Banking Day a correction relates to,
-  a foreign key to a Daily Close. Its Entries must take effect after that day.
+  a foreign key to a Daily Close. Its Entries, and its Settlement if it's pending, must
+  take effect after that day.
 - Nothing takes effect inside a closed day: a trigger on every table with an Effective Time
   (Entries, Settlements, Holds, Hold ends) refuses a row whose Effective Time falls in a
   closed day (its New York date). It first takes a shared advisory lock on the day
@@ -82,7 +83,7 @@ BEGIN
             day, TG_TABLE_NAME
             USING ERRCODE = 'check_violation', CONSTRAINT = 'effective_in_closed_day';
     END IF;
-    IF TG_TABLE_NAME = 'entries' THEN
+    IF TG_TABLE_NAME IN ('entries', 'settlements') THEN
         SELECT relates_to_day INTO related
         FROM ledger.transactions WHERE id = NEW.transaction_id;
         IF related IS NOT NULL AND day <= related THEN

@@ -59,12 +59,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _close(closes: DailyCloses, day: date, new: NewDailyClose) -> int:
     try:
-        closed, replayed = closes.close(day, new)
+        outcome = closes.close(day, new)
     except (CloseRefused, AlreadyClosed) as error:
         print(error, file=sys.stderr)
         return 2
+    closed = outcome.close
     how = "with an override" if closed.override is not None else "reconciled"
-    again = " (already, the same way)" if replayed else ""
+    again = " (already, the same way)" if outcome.replayed else ""
     print(f"{day} closed {how} by {closed.actor.operator_id}{again}")
     for status in closed.reconciliation:
         print(

@@ -24,16 +24,16 @@ def close_refusal(
     statuses: Sequence[DayStatus],
     threshold_cents: int,
     override: bool,
-) -> str:
-    """Why `day` can't be closed at `now`, or "" when it can. `statuses` is each Provider's
-    Reconciliation of the day."""
+) -> str | None:
+    """Why `day` can't be closed at `now`, or None when it can. `statuses` is each
+    Provider's Reconciliation of the day."""
     if not is_banking_day(day):
         return f"{day} is not a Banking Day"
     ends = banking_day_starts(day + timedelta(days=1))
     if now < ends:
         return f"{day} hasn't ended yet (it ends at {ends.isoformat()})"
     if override:
-        return ""
+        return None
     unreconciled = sorted(s.provider for s in statuses if not s.reconciled)
     if unreconciled or not statuses:
         named = ", ".join(unreconciled) or "any Provider"
@@ -48,7 +48,7 @@ def close_refusal(
             f"{day} has open Breaks above the threshold: {', '.join(over)}; resolve them, "
             "or close it with an override"
         )
-    return ""
+    return None
 
 
 def _total_exposure(statuses: Sequence[DayStatus]) -> dict[str, int]:

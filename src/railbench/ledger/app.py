@@ -496,8 +496,10 @@ def create_app(
     def close_day(
         banking_day: date, new: NewDailyClose, closes: DailyClosesDep, response: Response
     ) -> DailyClose:
-        closed, replayed = closes.close(banking_day, new)
-        return _respond(replayed, closed, response, location=f"/daily-closes/{banking_day}")
+        closed = closes.close(banking_day, new)
+        return _respond(
+            closed.replayed, closed.close, response, location=f"/daily-closes/{banking_day}"
+        )
 
     @app.get("/daily-closes")
     def list_daily_closes(closes: DailyClosesDep) -> list[DailyClose]:

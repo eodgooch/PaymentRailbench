@@ -39,6 +39,7 @@ from sqlalchemy import (
     Row,
     and_,
     insert,
+    or_,
     select,
     true,
 )
@@ -191,7 +192,7 @@ class Reconciliation:
         self._check(report_day_)
         now = self._clock.now()
         with self._engine.begin() as connection:
-            lock_name(connection, LockSpace.RECONCILIATION, str(report_day_))
+            lock_name(connection, LockSpace.RECONCILIATION, run_lock_key(report_day_))
             ingested = self._ingested(connection)
             following = report_day_.next
             report, later = ingested.get(report_day_.day), ingested.get(following.day)
@@ -350,7 +351,7 @@ class Reconciliation:
         ResolutionConflict for a Break already resolved otherwise."""
         now = self._clock.now()
         with self._engine.begin() as connection:
-            lock_name(connection, LockSpace.BREAK, identity)
+            lock_name(connection, LockSpace.BREAK, break_lock_key(identity))
             if connection.scalar(select(breaks.c.id).where(breaks.c.id == identity)) is None:
                 raise BreakNotFound(f"no Break {identity}")
             existing = connection.execute(
@@ -604,6 +605,43 @@ def _stated(row: Row[Any], report_date: date) -> StatedLine:
         amount=row.amount,
         settled_at=row.settled_at,
     )
+
+
+def run_lock_key(report_day_: ReportDay) -> str:
+    """The name a run of one Provider's Banking Day locks (`LockSpace.RECONCILIATION`)."""
+    return str(report_day_)
+
+
+def break_lock_key(identity: str) -> str:
+    """The name resolving one Break locks (`LockSpace.BREAK`)."""
+    return identity
+
+
+def hold_still(connection: Connection, report_days: Iterable[ReportDay]) -> None:
+    """Keep these Providers' Banking Days as they stand until the transaction ends: no run
+    of them can add a Break and none of their Breaks can be resolved. It takes each day's
+    run lock, then each of its Breaks' locks, every key in sorted order, so Daily Close can
+    check the days' status and record exactly what it checked (ADR 0016). A run or a
+    resolution takes one of these locks alone, so neither can deadlock with it."""
+    days = sorted(set(report_days))
+    for report_day_ in days:
+        lock_name(connection, LockSpace.RECONCILIATION, run_lock_key(report_day_))
+    if not days:
+        return
+    identities = connection.scalars(
+        select(breaks.c.id)
+        .where(
+            or_(
+                *(
+                    and_(breaks.c.provider == d.provider, breaks.c.banking_day == d.day)
+                    for d in days
+                )
+            )
+        )
+        .order_by(breaks.c.id)
+    ).all()
+    for identity in identities:
+        lock_name(connection, LockSpace.BREAK, break_lock_key(identity))
 
 
 def _record_evidence(connection: Connection, identity: str, evidence: Evidence) -> None:

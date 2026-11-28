@@ -49,10 +49,11 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from railbench.common.calendar import new_york_date
 from railbench.common.clock import Clock
 from railbench.common.fingerprint import fingerprint as payload_fingerprint
 from railbench.ledger import closed_days
-from railbench.ledger.closed_days import Placement, banking_day_of
+from railbench.ledger.closed_days import Placement
 from railbench.ledger.model import (
     Account,
     AccountType,
@@ -422,7 +423,8 @@ class Journal:
                 raise TooEarly(
                     f"a Settlement can't take effect before Transaction {transaction_id}"
                 )
-            _check_open(connection, request.effective_at)
+            # A correction's Settlement takes effect after the closed day it relates to too.
+            _check_open(connection, request.effective_at, original.relates_to_day)
             connection.execute(
                 insert(settlements).values(
                     transaction_id=transaction_id,
@@ -744,7 +746,7 @@ def _check_open(
 ) -> None:
     """Refuse a write taking effect inside a closed Banking Day, holding the day open until
     the commit; and a correction whose `relates_to_day` isn't a closed day before its own."""
-    day = banking_day_of(effective_at)
+    day = new_york_date(effective_at)
     days = [day] if relates_to_day is None else [relates_to_day, day]
     closed = closed_days.hold_open(connection, days)
     if day in closed:

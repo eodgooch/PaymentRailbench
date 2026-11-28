@@ -5,13 +5,17 @@ transaction-scoped Postgres advisory lock instead. The Journal uses the one-key 
 by a Transaction's id. Everything else uses the two-key form, `(space, key)`, with a space
 from `LockSpace`: Postgres keeps the one-key and two-key forms apart, so they never collide.
 A lock that needs several keys takes them in sorted order, so two takers can't deadlock.
+
+`lock_exact` passes its key through unchanged, for a lock that SQL also takes (migration
+0011's triggers lock a Banking Day as `day - DATE '1970-01-01'`), so both compute the same
+key, negative ones included.
 """
 
 from enum import IntEnum
 
 from sqlalchemy import Connection, func, select
 
-INT4_MAX = 2_147_483_647
+INT4_MIN, INT4_MAX = -2_147_483_648, 2_147_483_647
 
 
 class LockSpace(IntEnum):
@@ -34,10 +38,14 @@ def lock(connection: Connection, space: LockSpace, key: int) -> None:
     connection.execute(select(func.pg_advisory_xact_lock(int(space), key % INT4_MAX)))
 
 
-def lock_shared(connection: Connection, space: LockSpace, key: int) -> None:
-    """Hold `(space, key)` shared until the current transaction ends: any number of shared
-    holders at once, but none while another transaction holds it exclusively."""
-    connection.execute(select(func.pg_advisory_xact_lock_shared(int(space), key % INT4_MAX)))
+def lock_exact(connection: Connection, space: LockSpace, key: int, *, shared: bool = False) -> None:
+    """Hold `(space, key)`, with `key` exactly as given (it must fit a Postgres integer),
+    until the current transaction ends. Shared: any number of shared holders at once, but
+    none while another transaction holds it exclusively."""
+    if not INT4_MIN <= key <= INT4_MAX:
+        raise ValueError(f"advisory lock key {key} doesn't fit a Postgres integer")
+    take = func.pg_advisory_xact_lock_shared if shared else func.pg_advisory_xact_lock
+    connection.execute(select(take(int(space), key)))
 
 
 def lock_name(connection: Connection, space: LockSpace, name: str) -> None:

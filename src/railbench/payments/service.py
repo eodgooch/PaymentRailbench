@@ -758,7 +758,9 @@ class Payments:
 
     def make_available(self) -> int:
         """Release the availability Hold of every settled ACH pull whose time has come,
-        at its `available_at`, and record it `available`. Returns how many it moved."""
+        at its `available_at`, and record it `available`. Returns how many it moved. One the
+        Ledger refuses (its `available_at` inside a closed Banking Day, ADR 0016) is logged
+        and left settled, and the others still move; a person acts on it."""
         now = self._clock.now()
         later = transitions.alias("later")
         with self._engine.connect() as connection:
@@ -780,8 +782,16 @@ class Payments:
         moved = 0
         for payment_id, settled_at in settled:
             due = available_at(settled_at)
-            if due <= now and self._make_available(payment_id, due):
-                moved += 1
+            if due > now:
+                continue
+            try:
+                if self._make_available(payment_id, due):
+                    moved += 1
+            except LedgerError as error:
+                log.warning(
+                    "ACH funds not made Available",
+                    extra={"payment_id": payment_id, "reason": str(error)},
+                )
         return moved
 
     def _make_available(self, payment_id: int, due: datetime) -> bool:
