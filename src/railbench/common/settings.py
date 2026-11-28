@@ -10,7 +10,12 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+psycopg://railbench:railbench@localhost:5432/railbench"
-    ledger_readonly_database_url: str = ""
+    # The MCP server's own URL (SPEC §7.2, ADR 0017): it logs in as the SELECT-only role
+    # `railbench_readonly`, whose password `make dev` sets (an operator sets it elsewhere).
+    # The server refuses to start on an empty URL or one that could write.
+    ledger_readonly_database_url: SecretStr = SecretStr(
+        "postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/railbench"
+    )
     # The Ledger API runs every connection as this role (SET ROLE): SELECT and INSERT only on
     # the Ledger (migration 0002). The DATABASE_URL user must be a member of it. Empty or
     # unset to None: connect as the DATABASE_URL user itself.

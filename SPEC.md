@@ -270,7 +270,7 @@ Each milestone ends with all checks green, the README updated, and a stop for re
 
 ```
 DATABASE_URL=postgresql+psycopg://railbench:railbench@localhost:5432/railbench
-LEDGER_READONLY_DATABASE_URL=     # SELECT-only role, used by the MCP server and agent
+LEDGER_READONLY_DATABASE_URL=postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/railbench  # SELECT-only role, used by the MCP server and agent
 SIMULATOR_URL=http://localhost:8100
 WEBHOOK_SIGNING_SECRET=change-me
 ANTHROPIC_API_KEY=                # optional; agent steps skip when unset

@@ -36,3 +36,13 @@ def recovery_receivable_account(customer_account: str) -> str:
 
 def bank_cash_account(currency: str) -> str:
     return f"bank-cash:{currency.lower()}"
+
+
+_CUSTOMER_BALANCE = re.compile(r"^(?:recovery-receivable:)?customer:([a-z0-9][a-z0-9._-]*):[a-z]+$")
+
+
+def customer_of(code: str) -> str | None:
+    """The Customer ID behind a Customer Balance or its Recovery Receivable, or None for any
+    other Account."""
+    match = _CUSTOMER_BALANCE.match(code)
+    return None if match is None else match.group(1)
