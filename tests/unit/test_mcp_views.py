@@ -7,12 +7,12 @@ from typing import Any
 from hypothesis import given
 from hypothesis import strategies as st
 
+from railbench.common.masking import mask_account_numbers
 from railbench.mcp_server.views import (
     ActorView,
     EntryView,
     InboxEventView,
     _View,
-    mask_account_numbers,
 )
 from tests.account_numbers import account_numbers
 

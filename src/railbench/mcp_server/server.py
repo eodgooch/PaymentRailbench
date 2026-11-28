@@ -22,12 +22,12 @@ from pydantic import AwareDatetime
 from sqlalchemy import Connection, Engine, create_engine, text
 
 from railbench.common.clock import Clock
+from railbench.common.masking import mask_account_numbers
 from railbench.mcp_server import tools
 from railbench.mcp_server.views import (
     BalanceExplanation,
     BreakExplanation,
     PaymentTrace,
-    mask_account_numbers,
 )
 
 # Every tool only reads, and reads the same rows the same way every time.
