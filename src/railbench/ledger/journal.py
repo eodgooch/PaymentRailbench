@@ -16,11 +16,18 @@ Balances are derived on every read, never stored or cached (ADR 0009).
 `Journal.within(connection)` runs the same operations as one unit of work on a caller's
 open transaction (each write in a savepoint), so a caller such as the Inbox can commit its
 own rows and the Ledger writes they cause together, or neither.
+
+Nothing new takes effect inside a closed Banking Day (SPEC §3.4, ADR 0016): every write
+with an Effective Time (an Entry, Settlement, Hold or end of a Hold) first takes the day's
+shared lock and refuses a closed day (`DayClosed`), and the database checks again
+(migration 0011). A retry of something already written in the day before it closed still
+returns the original. A correction of a closed day takes effect where `placement` puts it,
+the start of the next open day, and names the closed day in `relates_to_day`.
 """
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -42,8 +49,11 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from railbench.common.calendar import new_york_date
 from railbench.common.clock import Clock
 from railbench.common.fingerprint import fingerprint as payload_fingerprint
+from railbench.ledger import closed_days
+from railbench.ledger.closed_days import Placement
 from railbench.ledger.model import (
     Account,
     AccountType,
@@ -149,6 +159,23 @@ class CurrencyMismatch(Rejected):
     pass
 
 
+class DayClosed(Rejected):
+    """Nothing new takes effect inside a closed Banking Day; a correction takes effect on
+    the next open day and names the closed one (`relates_to_day`)."""
+
+
+class NotAClosedDay(Rejected):
+    """`relates_to_day` must name a closed Banking Day before the correction's own."""
+
+
+# The database's own refusals (migration 0011), should a write ever get past the Journal's.
+CLOSED_DAY_REFUSALS: dict[str, type[Rejected]] = {
+    "effective_in_closed_day": DayClosed,
+    "correction_after_its_day": NotAClosedDay,
+    "transactions_relates_to_day_fkey": NotAClosedDay,
+}
+
+
 class Journal:
     def __init__(self, engine: Engine, clock: Clock, connection: Connection | None = None) -> None:
         self._engine = engine
@@ -174,12 +201,25 @@ class Journal:
 
     @contextmanager
     def _writing(self) -> Iterator[Connection]:
-        if self._connection is None:
-            with self._engine.begin() as connection:
-                yield connection
-        else:
-            with self._connection.begin_nested():
-                yield self._connection
+        try:
+            if self._connection is None:
+                with self._engine.begin() as connection:
+                    yield connection
+            else:
+                with self._connection.begin_nested():
+                    yield self._connection
+        except IntegrityError as error:
+            refusal = CLOSED_DAY_REFUSALS.get(_constraint(error) or "")
+            if refusal is not None:
+                raise refusal(str(error.orig)) from error
+            raise
+
+    def placement(self, moment: datetime) -> Placement:
+        """Where a write meant for `moment` takes effect: at `moment`, or, when it falls in a
+        closed Banking Day, at the start of the next open day, naming the closed day. Within
+        a unit of work, the day chosen is held open until the caller commits."""
+        with self._reading() as connection:
+            return closed_days.placement(connection, moment)
 
     def open_account(self, new: NewAccount) -> Account:
         values = {**new.model_dump(), "recorded_at": self._clock.now()}
@@ -290,13 +330,14 @@ class Journal:
         """Post a Transaction exactly once per Idempotency Key."""
         return self._write(
             key=new.idempotency_key,
-            fingerprint=payload_fingerprint({"post": new.model_dump(exclude={"idempotency_key"})}),
+            fingerprint=payload_fingerprint({"post": _payload(new)}),
             description=new.description,
             reverses=None,
             status=lambda _connection: new.status,
             actor=new.actor,
             effective_at=new.effective_at,
             new_entries=new.entries,
+            relates_to_day=new.relates_to_day,
         )
 
     def reverse(self, transaction_id: int, request: ReversalRequest) -> Posted:
@@ -334,7 +375,7 @@ class Journal:
                 )
             return TransactionStatus.POSTED
 
-        payload = {"reverse": transaction_id, **request.model_dump(exclude={"idempotency_key"})}
+        payload = {"reverse": transaction_id, **_payload(request)}
         try:
             return self._write(
                 key=request.idempotency_key,
@@ -348,6 +389,7 @@ class Journal:
                     NewEntry(account=entry.account, currency=entry.currency, amount=-entry.amount)
                     for entry in original.entries
                 ],
+                relates_to_day=request.relates_to_day,
             )
         except IntegrityError as error:
             if _constraint(error) == "transactions_reverses_id_key":
@@ -381,6 +423,8 @@ class Journal:
                 raise TooEarly(
                     f"a Settlement can't take effect before Transaction {transaction_id}"
                 )
+            # A correction's Settlement takes effect after the closed day it relates to too.
+            _check_open(connection, request.effective_at, original.relates_to_day)
             connection.execute(
                 insert(settlements).values(
                     transaction_id=transaction_id,
@@ -410,8 +454,14 @@ class Journal:
         Balance from its Effective Time and moves no money. It isn't refused for exceeding
         the Available Balance: deciding that is the caller's job."""
         fingerprint = payload_fingerprint({"hold": new.model_dump(exclude={"idempotency_key"})})
+        with self._reading() as connection:
+            # A retry returns the original even once its day has closed.
+            original = _replayed(connection, holds, new.idempotency_key, fingerprint)
+            if original is not None:
+                return HoldRecorded(hold=_read_hold(connection, original), replayed=True)
         with self._writing() as connection:
             account_ids = _resolve_accounts(connection, [(new.account, new.currency)])
+            _check_open(connection, new.effective_at)
             hold_id: int | None = connection.scalar(
                 pg_insert(holds)
                 .values(
@@ -431,9 +481,9 @@ class Journal:
         with self._reading() as connection:
             if hold_id is not None:
                 return HoldRecorded(hold=_read_hold(connection, hold_id), replayed=False)
-            original = _replayed(connection, holds, new.idempotency_key, fingerprint)
-            assert original is not None
-            return HoldRecorded(hold=_read_hold(connection, original), replayed=True)
+            concurrent = _replayed(connection, holds, new.idempotency_key, fingerprint)
+            assert concurrent is not None
+            return HoldRecorded(hold=_read_hold(connection, concurrent), replayed=True)
 
     def hold(self, hold_id: int) -> Hold:
         with self._reading() as connection:
@@ -450,6 +500,7 @@ class Journal:
             hold = _read_hold(connection, hold_id)
             if request.effective_at < hold.effective_at:
                 raise TooEarly(f"Hold {hold_id} can't be released before it was placed")
+            _check_open(connection, request.effective_at)
             connection.execute(
                 insert(hold_ends).values(
                     hold_id=hold_id,
@@ -504,15 +555,14 @@ class Journal:
         try:
             return self._write(
                 key=new.idempotency_key,
-                fingerprint=payload_fingerprint(
-                    {"capture": hold_id, "post": new.model_dump(exclude={"idempotency_key"})}
-                ),
+                fingerprint=payload_fingerprint({"capture": hold_id, "post": _payload(new)}),
                 description=new.description,
                 reverses=None,
                 status=lambda _connection: new.status,
                 actor=new.actor,
                 effective_at=new.effective_at,
                 new_entries=new.entries,
+                relates_to_day=new.relates_to_day,
                 on_posted=end_hold,
             )
         except IntegrityError as error:
@@ -531,14 +581,21 @@ class Journal:
         actor: Actor,
         effective_at: datetime,
         new_entries: Sequence[NewEntry],
+        relates_to_day: date | None = None,
         on_posted: Callable[[Connection, int, datetime], None] | None = None,
     ) -> Posted:
         """Insert a Transaction and its Entries once per Idempotency Key. `status` runs
         first, inside the commit, so it can take a lock and read before deciding; `on_posted`
-        runs after the Entries, in the same commit, only when the Transaction is new."""
+        runs after the Entries, in the same commit, only when the Transaction is new. A new
+        Transaction must take effect in an open day (a retry of one needn't)."""
         recorded_at = self._clock.now()
         with self._writing() as connection:
             decided = status(connection)
+            posted_already = connection.scalar(
+                select(transactions.c.id).where(transactions.c.idempotency_key == key)
+            )
+            if posted_already is None:
+                _check_open(connection, effective_at, relates_to_day)
             transaction_id: int | None = connection.scalar(
                 pg_insert(transactions)
                 .values(
@@ -548,6 +605,7 @@ class Journal:
                     reverses_id=reverses,
                     status=decided,
                     recorded_at=recorded_at,
+                    relates_to_day=relates_to_day,
                 )
                 .on_conflict_do_nothing(index_elements=[transactions.c.idempotency_key])
                 .returning(transactions.c.id)
@@ -683,6 +741,37 @@ def _held(account_id: int, effective_at: datetime, known_at: datetime) -> Select
     )
 
 
+def _check_open(
+    connection: Connection, effective_at: datetime, relates_to_day: date | None = None
+) -> None:
+    """Refuse a write taking effect inside a closed Banking Day, holding the day open until
+    the commit; and a correction whose `relates_to_day` isn't a closed day before its own."""
+    day = new_york_date(effective_at)
+    days = [day] if relates_to_day is None else [relates_to_day, day]
+    closed = closed_days.hold_open(connection, days)
+    if day in closed:
+        raise DayClosed(
+            f"Banking Day {day} is closed: nothing new takes effect inside it; a correction "
+            "takes effect on the next open day and names this one (relates_to_day)"
+        )
+    if relates_to_day is not None:
+        if relates_to_day not in closed:
+            raise NotAClosedDay(f"relates_to_day {relates_to_day} is not a closed Banking Day")
+        if day <= relates_to_day:
+            raise NotAClosedDay(
+                f"a correction relating to {relates_to_day} must take effect after it, not on {day}"
+            )
+
+
+def _payload(request: NewTransaction | ReversalRequest) -> dict[str, Any]:
+    """A request's fingerprinted fields: all but the Idempotency Key. `relates_to_day`
+    counts only when set, so requests that don't set it fingerprint as they always have."""
+    payload = request.model_dump(exclude={"idempotency_key", "relates_to_day"})
+    if request.relates_to_day is not None:
+        payload["relates_to_day"] = request.relates_to_day.isoformat()
+    return payload
+
+
 def _lock(connection: Connection, transaction_id: int) -> None:
     """Serialise settling and reversing one Transaction until this commit ends. An advisory
     lock, since row locks need UPDATE, which the app role doesn't have. It's keyed by the
@@ -755,6 +844,7 @@ def _read_transaction(connection: Connection, transaction_id: int) -> Transactio
         status=TransactionStatus(row.status),
         reverses=row.reverses_id,
         reversed_by=reversed_by,
+        relates_to_day=row.relates_to_day,
         settlement=None
         if settlement is None
         else Settlement(

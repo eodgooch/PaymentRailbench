@@ -8,7 +8,8 @@ of Mintwharf's buyers and of time:
 1. open each Customer's Customer Balance at the start;
 2. hand the Simulator its plan for every Payment (outcome and Faults, resolved from the
    seed), the way a test would configure a sandbox;
-3. originate each Payment, then close each auction, through the Ledger API at its time;
+3. originate each Payment, then close each auction, through the Ledger API at its time
+   (and close each Banking Day the Scenario closes, after that moment's jobs in step 4);
 4. move the Clock straight to the next moment anything is due (a Payment to originate, an
    auction to close, a Payment to settle or end, a webhook to deliver, ACH funds due to
    become Available, a Settlement Report with anything on it to publish), tick the
@@ -55,7 +56,7 @@ from railbench.payments.reports import SettlementReports
 from railbench.payments.service import Payments
 from railbench.reconciliation.service import Reconciliation
 from railbench.scenarios.manifest import Manifest, manifest_for
-from railbench.scenarios.model import Scenario, ScenarioAuctionClose
+from railbench.scenarios.model import Scenario, ScenarioAuctionClose, ScenarioDailyClose
 from railbench.scenarios.servers import free_port, serving
 from railbench.scenarios.summary import Summary, ledger_summary
 from railbench.simulator.app import create_app as create_simulator_app
@@ -186,6 +187,7 @@ def run(
 
             waiting = sorted(scenario.payments, key=lambda p: p.at)  # stable: file order ties
             closing = sorted(scenario.auction_closes, key=lambda a: a.at)
+            closing_days = sorted(scenario.daily_closes, key=lambda d: d.at)
             originated: dict[str, int] = {}
             ticks: list[datetime] = []
             while True:
@@ -220,6 +222,8 @@ def run(
                 marketplace.release_payouts()
                 reports.ingest_due()
                 reconciliation.reconcile_due()
+                while closing_days and scenario.start + closing_days[0].at <= now:
+                    _close_day(ledger, closing_days.pop(0))
                 ticks.append(now)
                 if len(ticks) > MAX_TICKS:
                     raise RunDidNotSettle(f"{scenario.name} still busy after {MAX_TICKS} ticks")
@@ -230,6 +234,7 @@ def run(
                         simulator.next_report_due(),
                         waiting[0].at + scenario.start if waiting else None,
                         closing[0].at + scenario.start if closing else None,
+                        closing_days[0].at + scenario.start if closing_days else None,
                         _next_available(payments, originated.values()),
                         reconciliation.next_due(),
                     )
@@ -294,6 +299,18 @@ def _auction_close(
         ],
         "instant_payouts": scenario.instant_payouts(close),
     }
+
+
+def _close_day(ledger: httpx.Client, close: ScenarioDailyClose) -> None:
+    response = ledger.post(
+        f"/daily-closes/{close.day.isoformat()}",
+        json={
+            "actor": {"operator_id": close.operator},
+            "override": None if close.override is None else {"reason": close.override},
+        },
+    )
+    if response.is_error:
+        raise RuntimeError(f"the Ledger refused to close {close.day}: {response.text}")
 
 
 def _next_available(payments: Payments, payment_ids: Iterable[int]) -> datetime | None:

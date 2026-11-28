@@ -59,7 +59,9 @@ The Ledger is double-entry and append-only, in the `ledger` schema (migration `0
   `POST /holds/{id}/capture` with a Transaction, which is posted in the same commit and must
   take money out of the held Account. A second release or capture, or a release after a
   capture, is a `409`. Holds are append-only too (`holds` and `hold_ends`), and bitemporal
-  like Entries. Daily Close comes later.
+  like Entries.
+- **Daily Close** (`make close-day`, ADR 0016) locks a reconciled Banking Day: nothing new
+  takes effect inside it. See [Daily Close](#daily-close).
 - **Idempotency:** every Transaction has a unique Idempotency Key and a SHA-256 fingerprint of
   its payload (times compared as instants). The row goes in with `ON CONFLICT DO NOTHING`,
   so concurrent posts of one key post once. The fingerprint covers the Entries, Actor,
@@ -335,6 +337,29 @@ report before reconciling it, so writes in flight have committed. A
 Scenario run reconciles every Banking Day it covers and prints the Breaks; replaying the
 Ledger reproduces them.
 
+## Daily Close
+
+Finance closes a Banking Day once it's reconciled (SPEC §3.4, ADR 0016):
+
+```sh
+make close-day DAY=2026-09-09 OPERATOR=op-marisol
+make close-day DAY=2026-09-04 OPERATOR=op-marisol OVERRIDE_REASON="Breaks are with the Provider"
+```
+
+or `POST /daily-closes/{date}` with `{"actor": {"operator_id": …}, "override": {"reason": …}}`
+(the override optional; `GET /daily-closes` and `GET /daily-closes/{date}` read them back). A
+day closes once it has ended in New York, by a person, when every Provider has reconciled it
+and its open Breaks' total USD exposure is at most `DAILY_CLOSE_THRESHOLD_CENTS` (default 0),
+or with an override, which is recorded with its reason and what Reconciliation said. After
+that no Entry, Settlement, Hold or end of a Hold may take effect inside the day: the Journal
+refuses it (`422`) and a database trigger refuses it again, for any writer, under a lock the
+close shares with every write into the day, so the two never race. A **correction** takes
+effect at the start of the **next open day**, the first Banking Day after it that isn't closed,
+and names the closed day in the Transaction's `relates_to_day`: a Provider Adjustment decided
+after its day closed is booked that way (`scenarios/provider-adjustment-on-a-closed-day.yaml`),
+and a person posting one sets it on the Transaction or Reversal. A Scenario can close days
+(`daily_closes`), and replaying the Ledger records each close at the moment it was recorded.
+
 ## Scenarios and delivery Faults
 
 A **Scenario** is a named, seeded YAML file of Customers, ACH pulls, Auction Closes and
@@ -402,6 +427,8 @@ recorded), reproduces the Ledger exactly, Recorded Times included.
   the Ledger API
 - `src/railbench/reconciliation`: the matching rules (pure), the job, the Exception Queue
   and resolutions; served by the Ledger API
+- `src/railbench/daily_close`: closing a Banking Day (the rules are pure) and its CLI; the
+  Journal's side, closed days and where a correction goes, is `ledger/closed_days.py`
 - `src/railbench/simulator`: the Simulator, a separate service (ADR 0005), with ACH and RTP,
   scripted endings, delivery Faults, and Settlement Reports with their Faults
 - `src/railbench/scenarios`: Scenario files, the runner and CLI, the Fault Manifest, the
@@ -414,7 +441,7 @@ recorded), reproduces the Ledger exactly, Recorded Times included.
   its plans, delivery Faults and the Fault Manifest; `0007` pushes and RTP, and the
   `marketplace` schema; `0008` Returns and return exceptions; `0009` Settlement Reports,
   their lines and Provider Adjustments; `0010` Reconciliation runs, Breaks, their evidence
-  and resolutions.
+  and resolutions; `0011` Daily Closes, `relates_to_day` and the closed-day triggers.
 
 Nothing reads the system time directly: code takes a `Clock` (`WallClock` by default,
 `ManualClock` in tests and Scenarios), and a ruff rule bans `datetime.now()` and friends

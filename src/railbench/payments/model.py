@@ -102,7 +102,10 @@ class ProviderAdjustment(_Value):
     line_id: str
     reason: AdjustmentReason
     amount: int  # signed, as reported: + into Mintwharf's account, - out of it
+    # When it took effect: the line's `settled_at`, or, booked as a correction of a closed
+    # Banking Day, the start of the next open day, naming the closed one (ADR 0016).
     effective_at: datetime
+    relates_to_day: date | None = None
     outcome: AdjustmentOutcome
     payment_id: int | None
     transaction_id: int | None

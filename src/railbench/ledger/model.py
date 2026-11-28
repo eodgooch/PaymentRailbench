@@ -7,7 +7,7 @@ rules; the database enforces the same rules again (migration 0002).
 """
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -21,6 +21,9 @@ AccountCode = Annotated[
 ]
 IdempotencyKey = Annotated[str, Field(min_length=1, max_length=200)]
 NonEmpty = Annotated[str, Field(min_length=1, max_length=200)]
+# Why a person did something the rules wouldn't do on their own: resolved a Break, closed a
+# Banking Day with an override.
+Reason = Annotated[str, Field(min_length=1, max_length=1000)]
 
 
 def _not_zero(amount: int) -> int:
@@ -110,7 +113,10 @@ class NewEntry(_Value):
 
 
 class NewTransaction(_Value):
-    """A Transaction to post. Its Entries must sum to zero in each currency."""
+    """A Transaction to post. Its Entries must sum to zero in each currency.
+
+    A correction of a closed Banking Day takes effect in an open day after it and names the
+    closed day in `relates_to_day` (SPEC §3.4, ADR 0016)."""
 
     idempotency_key: IdempotencyKey
     actor: Actor
@@ -118,6 +124,7 @@ class NewTransaction(_Value):
     description: Annotated[str, Field(max_length=500)] = ""
     status: TransactionStatus = TransactionStatus.POSTED
     entries: Annotated[list[NewEntry], Field(min_length=2)]
+    relates_to_day: date | None = None
 
     @model_validator(mode="after")
     def _balances(self) -> Self:
@@ -131,12 +138,15 @@ class NewTransaction(_Value):
 
 
 class ReversalRequest(_Value):
-    """A request to reverse a Transaction, posted or pending (ADR 0009)."""
+    """A request to reverse a Transaction, posted or pending (ADR 0009). Reversing one from
+    a closed Banking Day is a correction: it takes effect in an open day after it and names
+    the closed day in `relates_to_day`."""
 
     idempotency_key: IdempotencyKey
     actor: Actor
     effective_at: AwareDatetime
     description: Annotated[str, Field(max_length=500)] = ""
+    relates_to_day: date | None = None
 
 
 class SettlementRequest(_Value):
@@ -175,6 +185,8 @@ class Transaction(_Value):
     reversed_by: int | None
     settlement: Settlement | None
     entries: list[Entry]
+    # The closed Banking Day this Transaction corrects, if it's a correction (ADR 0016).
+    relates_to_day: date | None = None
 
 
 class Posted(_Value):

@@ -3,7 +3,8 @@ for the schema, its constraints and its triggers; these definitions only name th
 
 from typing import Any
 
-from sqlalchemy import BigInteger, Column, DateTime, MetaData, Table, Text
+from sqlalchemy import BigInteger, Column, Date, DateTime, MetaData, Table, Text
+from sqlalchemy.dialects.postgresql import JSONB
 
 from railbench.common.db import LEDGER_SCHEMA
 
@@ -29,6 +30,8 @@ transactions = Table(
     Column("reverses_id", BigInteger, unique=True),
     Column("status", Text, nullable=False),
     Column("recorded_at", DateTime(timezone=True), nullable=False),
+    # A correction's closed Banking Day: the one it would have taken effect in (0011).
+    Column("relates_to_day", Date),
 )
 
 
@@ -98,4 +101,17 @@ hold_ends = Table(
     Column("payload_fingerprint", Text),
     *_times(),
     *_actor(),
+)
+
+daily_closes = Table(
+    "daily_closes",
+    metadata,
+    Column("id", BigInteger, primary_key=True),
+    Column("banking_day", Date, nullable=False, unique=True),
+    Column("actor_operator_id", Text, nullable=False),
+    Column("actor_proposal_id", Text),
+    Column("override_reason", Text),
+    Column("threshold_cents", BigInteger, nullable=False),
+    Column("reconciliation", JSONB, nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
 )

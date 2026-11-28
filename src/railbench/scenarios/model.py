@@ -31,6 +31,11 @@ Their sizes are checked against what the Payment moves (a Payout's is its seller
 less Mintwharf's fee): a wrong amount stays above zero, an adjustment claws back at most what
 settled, and only a Payout is recalled.
 
+A Scenario can close Banking Days (SPEC §3.4, ADR 0016): each Daily Close names the day,
+when (`at` after the start), the operator who closes it and, to close it whatever
+Reconciliation says, an override reason. The runner closes it through the Ledger API after
+that moment's jobs, and the run fails if the Ledger refuses.
+
 A `return` Fault returns an ACH pull with a NACHA return code, `at` after it settles
 (ADR 0013). The Scenario knows when each pull settles (the Ledger originates it at `at` after
 the start, and ACH timing is fixed by the calendar), so a Return outside its code's Return
@@ -40,14 +45,14 @@ Payment. Only a pull that settles can be returned, never a Payout.
 
 import random
 from collections import Counter
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
 import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from railbench.ledger.model import BIGINT_MAX
+from railbench.ledger.model import BIGINT_MAX, Reason
 from railbench.marketplace.model import payout_key
 from railbench.marketplace.service import seller_fee
 from railbench.payments.accounts import customer_balance_account
@@ -144,6 +149,15 @@ class ScenarioAuctionClose(_Strict):
     payouts: tuple[ScenarioPayout, ...] = ()
 
 
+class ScenarioDailyClose(_Strict):
+    """A person closing Banking Day `day`, `at` after the Scenario starts."""
+
+    day: date
+    at: timedelta
+    operator: Slug
+    override: Reason | None = None
+
+
 class _OnPayment(_Strict):
     payment: Slug
 
@@ -223,6 +237,7 @@ class Scenario(_Strict):
     customers: Annotated[tuple[Customer, ...], Field(min_length=1)]
     payments: tuple[ScenarioPayment, ...] = ()
     auction_closes: tuple[ScenarioAuctionClose, ...] = ()
+    daily_closes: tuple[ScenarioDailyClose, ...] = ()
     faults: tuple[ScenarioFault, ...] = ()
     random_faults: RandomFaults | None = None
     # The Ledger's settings for the run, when the Scenario needs other than the defaults.
@@ -238,6 +253,7 @@ class Scenario(_Strict):
             ("Customer", [c.id for c in self.customers]),
             ("Payment or Payout", [p.id for p in self.payments] + [p.id for p in payouts]),
             ("Auction Close", [a.id for a in self.auction_closes]),
+            ("Daily Close day", [str(d.day) for d in self.daily_closes]),
             ("Fault", [f.id for f in self.faults]),
         ):
             repeated = [found for found, count in Counter(ids).items() if count > 1]
