@@ -56,6 +56,12 @@ from railbench.payments.accounts import clearing_account, customer_balance_accou
 from railbench.payments.model import NewPayment
 from railbench.payments.provider import SimulatorProvider
 from railbench.payments.service import Payments
+from railbench.scenarios.checks import (
+    clearing_accounts_net_to_zero,
+    deficits_are_in_recovery_receivable,
+    replay_reproduces_the_ledger,
+    transactions_balance,
+)
 from railbench.scenarios.replay import replay_inbox
 from railbench.scenarios.runner import fresh_database
 from railbench.scenarios.summary import Summary, ledger_summary
@@ -275,11 +281,15 @@ class AchPullMachine(RuleBasedStateMachine):
     def the_ledger_holds_together(self) -> None:
         summary = self._summary()
         transactions = summary["transactions"]
-        for key, transaction in transactions.items():
-            totals: dict[str, int] = {}
-            for _account, currency, amount, *_ in transaction["entries"]:
-                totals[currency] = totals.get(currency, 0) + amount
-            assert set(totals.values()) <= {0}, key
+        # The Ledger's invariants as the Night's report checks them (railbench.scenarios.checks).
+        for check in (
+            transactions_balance(summary),
+            clearing_accounts_net_to_zero(summary),
+            deficits_are_in_recovery_receivable(
+                summary, lambda code: self.journal.balances(code, END_OF_TIME)
+            ),
+        ):
+            assert check.passed, (check.name, check.failures)
 
         for pull in self.pulls:
             payment = self.payments.payment(pull.ledger_id)
@@ -335,7 +345,10 @@ class AchPullMachine(RuleBasedStateMachine):
             return
         accounts = {p.customer for p in self.pulls}
         replay_inbox(self.owner, self.target, accounts)
-        assert ledger_summary(self.replay_owner, accounts) == self._summary()
+        check = replay_reproduces_the_ledger(
+            self._summary(), ledger_summary(self.replay_owner, accounts)
+        )
+        assert check.passed, check.failures
 
 
 @pytest.fixture
