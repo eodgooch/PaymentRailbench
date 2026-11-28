@@ -373,12 +373,14 @@ read-only, with no free-form SQL:
 | `explain_break(break_id)` | a Break's type, exposure, age and status, its facts, every evidence row in full, the Payments it concerns and its related Breaks |
 
 Money is integer Minor Units beside its currency, times are ISO 8601 UTC, Customers appear by
-ID, and no bank account number leaves the server: any run of 8 to 17 digits in any string is
-cut to `****` and its last four. The server logs in as `railbench_readonly` (migration 0012),
-which has `SELECT` on the Ledger's side and nothing else, no access at all to the Simulator's
-schema (it holds the Fault Manifest), and read-only sessions. It connects with its own
+ID, and no bank account number leaves the server: any number of 8 or more digits in any
+string (straight, grouped by spaces or dashes, or glued to letters), and any such integer in
+a Break's facts, is cut to `****` and its last four, except in Railbench's own IDs and in
+dates. The server logs in as `railbench_readonly` (migration 0012), which has `SELECT` on
+the Ledger's side and nothing else, no access at all to the Simulator's schema (it holds
+the Fault Manifest), and read-only sessions. It connects with its own
 `LEDGER_READONLY_DATABASE_URL`, never `DATABASE_URL`, and refuses to start on a user that
-could write anything.
+could write anything (ADR 0017 lists what it checks).
 
 To try it on a Night, start the stack (which sets the role's development password,
 `LEDGER_READONLY_PASSWORD`, default `railbench_readonly`), run a Scenario and keep its
@@ -386,38 +388,50 @@ database:
 
 ```sh
 make dev
-make scenario SCENARIO=scenarios/settlement-report-faults.yaml KEEP=1   # prints "Kept database scenario_…"
+make scenario SCENARIO=scenarios/settlement-report-faults.yaml KEEP=1
 ```
 
-then register the server with your MCP client, pointing it at that database (or at
-`railbench` for `make dev`'s own). Claude Code:
+The run's last line names the database it kept, e.g. `Kept database scenario_f654f3fd21`:
+that name is `<database>` below (or use `railbench`, `make dev`'s own database). A
+balance's default `known_at`, and a Break's age, are measured from the server's "now", the
+wall clock unless `--as-of` fixes it; for a Night, give it a moment after the Night
+(`--as-of 2026-09-12T00:00:00Z` for this one), or its Breaks read as weeks old.
+
+Claude Code:
 
 ```sh
 claude mcp add --transport stdio \
-  --env LEDGER_READONLY_DATABASE_URL=postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/scenario_… \
-  railbench -- uv --directory /path/to/PaymentRailbench run python -m railbench.mcp_server
+  --env LEDGER_READONLY_DATABASE_URL=postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/<database> \
+  railbench -- uv --directory /path/to/PaymentRailbench run python -m railbench.mcp_server \
+  --as-of 2026-09-12T00:00:00Z
 ```
 
-Claude Desktop (`claude_desktop_config.json`, under Settings → Developer → Edit Config):
+Claude Desktop (`claude_desktop_config.json`, under Settings → Developer → Edit Config). It
+starts servers without your shell's `PATH`, so give `uv`'s absolute path (`which uv`, e.g.
+`/Users/you/.local/bin/uv`) and the repository's:
 
 ```json
 {
   "mcpServers": {
     "railbench": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/PaymentRailbench", "run", "python", "-m", "railbench.mcp_server"],
+      "command": "/absolute/path/to/uv",
+      "args": [
+        "--directory", "/absolute/path/to/PaymentRailbench",
+        "run", "python", "-m", "railbench.mcp_server", "--as-of", "2026-09-12T00:00:00Z"
+      ],
       "env": {
-        "LEDGER_READONLY_DATABASE_URL": "postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/scenario_…"
+        "LEDGER_READONLY_DATABASE_URL": "postgresql+psycopg://railbench_readonly:railbench_readonly@localhost:5432/<database>"
       }
     }
   }
 }
 ```
 
-Then ask, say, "why is Break brk_… open, and which Payment is it about?". `make mcp` runs the
-same server in the foreground (it speaks MCP on stdin and stdout, so it's for a client, not a
-person). Outside development, give the role a password of your own (`ALTER ROLE
-railbench_readonly PASSWORD …`) and keep it out of the repository, like every other secret.
+Then ask, say, "why is Break brk_… open, and which Payment is it about?". `make mcp
+[AS_OF=…]` runs the same server in the foreground (it speaks MCP on stdin and stdout, so
+it's for a client, not a person). Outside development, give the role a password of your own
+(`ALTER ROLE railbench_readonly PASSWORD …`) and keep it out of the repository, like every
+other secret. Drop a kept database when done: `DROP DATABASE "<database>"`.
 
 ## Scenarios and delivery Faults
 

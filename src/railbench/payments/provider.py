@@ -19,7 +19,7 @@ import csv
 import io
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal, Protocol, cast, get_args
@@ -198,24 +198,7 @@ class SimulatorProvider:
         return read_report_csv(self.name, report_date, body)
 
     def read_event(self, body: bytes) -> ProviderEvent:
-        try:
-            event = json.loads(body)
-            occurred_at = datetime.fromisoformat(event["occurred_at"])
-            if occurred_at.utcoffset() is None:
-                raise ValueError("occurred_at has no UTC offset")
-            reported = EVENT_STATES[event["type"]]
-            code = None
-            if reported is PaymentState.RETURNED:  # an unknown code is a ValueError too
-                code = return_code(str(event["return"]["code"]))
-            return ProviderEvent(
-                event_id=str(event["event_id"]),
-                provider_payment_id=str(event["payment"]["id"]),
-                reported=reported,
-                occurred_at=occurred_at,
-                return_code=code,
-            )
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            raise MalformedEvent(f"not a Simulator Provider Event: {error!r}") from error
+        return read_simulator_event(body)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -230,6 +213,36 @@ class SimulatorProvider:
     @staticmethod
     def _payment(body: dict[str, Any]) -> ProviderPayment:
         return ProviderPayment(provider_payment_id=body["id"], status=PaymentState(body["status"]))
+
+
+def read_simulator_event(body: bytes) -> ProviderEvent:
+    """A Simulator Provider Event read out of its body (already verified, or stored in the
+    Inbox): pure, so a reader can tell which Payment an Inbox event is about without the
+    adapter's HTTP client."""
+    try:
+        event = json.loads(body)
+        occurred_at = datetime.fromisoformat(event["occurred_at"])
+        if occurred_at.utcoffset() is None:
+            raise ValueError("occurred_at has no UTC offset")
+        reported = EVENT_STATES[event["type"]]
+        code = None
+        if reported is PaymentState.RETURNED:  # an unknown code is a ValueError too
+            code = return_code(str(event["return"]["code"]))
+        return ProviderEvent(
+            event_id=str(event["event_id"]),
+            provider_payment_id=str(event["payment"]["id"]),
+            reported=reported,
+            occurred_at=occurred_at,
+            return_code=code,
+        )
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise MalformedEvent(f"not a Simulator Provider Event: {error!r}") from error
+
+
+# How each Provider's Provider Events are read, by Provider name.
+EVENT_READERS: dict[str, Callable[[bytes], ProviderEvent]] = {
+    SimulatorProvider.name: read_simulator_event
+}
 
 
 def _verify(secret: str, body: bytes, headers: Mapping[str, str], now: datetime) -> None:

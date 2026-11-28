@@ -23,7 +23,12 @@ from sqlalchemy import Connection, Engine, create_engine, text
 
 from railbench.common.clock import Clock
 from railbench.mcp_server import tools
-from railbench.mcp_server.views import BalanceExplanation, BreakExplanation, PaymentTrace
+from railbench.mcp_server.views import (
+    BalanceExplanation,
+    BreakExplanation,
+    PaymentTrace,
+    mask_account_numbers,
+)
 
 # Every tool only reads, and reads the same rows the same way every time.
 READ_ONLY = ToolAnnotations(
@@ -52,9 +57,16 @@ def read_only_engine(database_url: str) -> Engine:
 
 
 def check_read_only(engine: Engine) -> None:
-    """Refuse a connection whose user is a superuser, can create roles or databases, is a
-    member of any other role, owns any table, view or sequence, or may change one (any
-    table privilege but SELECT; USAGE or UPDATE on a sequence)."""
+    """Refuse a connection whose user could write anything, or become someone who could:
+
+    - a superuser, or one that can create roles or databases, or bypasses row security;
+    - a member of any other role (it could SET ROLE into it);
+    - CREATE or TEMPORARY on the database, or CREATE on any schema;
+    - owning any table, view or sequence, or any privilege on one but SELECT, on the whole
+      relation or on any of its columns (USAGE or UPDATE, for a sequence);
+    - EXECUTE on any SECURITY DEFINER function outside the system catalogs (it would run
+      with its owner's privileges).
+    """
     with engine.connect() as connection:
         problems = list(connection.execute(text(_WRITE_PATHS)).scalars())
     if problems:
@@ -64,7 +76,17 @@ def check_read_only(engine: Engine) -> None:
         )
 
 
-_WRITE_PATHS = """
+def _listed(what: str, name: str) -> str:
+    """One problem line for the relations or functions matched: how many, and the first
+    three by name."""
+    return f"""
+SELECT '{what} (' || count(*) || '), such as '
+       || array_to_string((array_agg({name} ORDER BY {name}))[1:3], ', ')"""
+
+
+_SYSTEM_SCHEMA = "(n.nspname IN ('pg_catalog', 'information_schema') OR n.nspname LIKE 'pg_toast%')"
+
+_WRITE_PATHS = f"""
 SELECT 'is a superuser, or can create roles or databases, or bypasses row security'
 FROM pg_roles
 WHERE rolname = current_user AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)
@@ -74,17 +96,28 @@ FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
 WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)
 HAVING count(*) > 0
 UNION ALL
-SELECT 'owns or may change ' || count(*) || ' tables, views or sequences, such as '
-       || array_to_string((array_agg(n.nspname || '.' || c.relname
-                                     ORDER BY n.nspname, c.relname))[1:3], ', ')
+SELECT 'may create in or make temporary tables in this database'
+WHERE has_database_privilege(current_database(), 'CREATE, TEMPORARY')
+UNION ALL
+{_listed("may create in schemas", "n.nspname")}
+FROM pg_namespace n
+WHERE NOT {_SYSTEM_SCHEMA} AND has_schema_privilege(n.oid, 'CREATE')
+HAVING count(*) > 0
+UNION ALL
+{_listed("owns or may change tables, views or sequences", "n.nspname || '.' || c.relname")}
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
+  AND NOT {_SYSTEM_SCHEMA}
   AND (pg_get_userbyid(c.relowner) = current_user
        OR CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE, UPDATE')
           ELSE has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+               OR has_any_column_privilege(c.oid, 'INSERT, UPDATE, REFERENCES')
           END)
+HAVING count(*) > 0
+UNION ALL
+{_listed("may run SECURITY DEFINER functions", "n.nspname || '.' || p.proname")}
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE p.prosecdef AND NOT {_SYSTEM_SCHEMA} AND has_function_privilege(p.oid, 'EXECUTE')
 HAVING count(*) > 0
 """
 
@@ -94,11 +127,13 @@ def create_server(engine: Engine, clock: Clock) -> MCPServer:
 
     @server.tool(annotations=READ_ONLY)
     def trace_payment(payment_id: int) -> PaymentTrace:
-        """Trace one Payment, by the Ledger's Payment ID: the Provider Events received for it
-        in the Inbox (by receipt, with what applying each did), then the state changes they
-        and the system jobs made (by Recorded Time), then the Entries booked for it (by
-        Recorded Time). Use it to see why a Payment stands where it does."""
-        with _reading(engine) as connection, _anticipated():
+        """Trace one Payment, by the Ledger's Payment ID: every Provider Event received for it
+        in the Inbox (by receipt, with the state it reported and what applying it did,
+        including one never applied because it arrived before the Ledger knew the Payment),
+        then the state changes they and the system jobs made (by Recorded Time), then the
+        Entries booked for it (by Recorded Time). Use it to see why a Payment stands where it
+        does."""
+        with _translating_errors(), _reading(engine) as connection:
             return tools.trace_payment(connection, payment_id)
 
     @server.tool(annotations=READ_ONLY)
@@ -110,7 +145,7 @@ def create_server(engine: Engine, clock: Clock) -> MCPServer:
         `known_at` (default: now), and list every Entry and open Hold they are made of.
         `account` is an Account code, e.g. `customer:c-avery:usd` for a Customer Balance or
         `clearing:simulator:ach:usd`. Times are ISO 8601 with an offset."""
-        with _reading(engine) as connection, _anticipated():
+        with _translating_errors(), _reading(engine) as connection:
             return tools.explain_balance(
                 connection, account, effective_at, known_at, now=clock.now()
             )
@@ -118,10 +153,12 @@ def create_server(engine: Engine, clock: Clock) -> MCPServer:
     @server.tool(annotations=READ_ONLY)
     def explain_break(break_id: str) -> BreakExplanation:
         """Explain one Reconciliation Break, by its ID (`brk_...`): its Break Type, exposure,
-        age and status, the facts Reconciliation recorded, every evidence row in full (Payments,
-        state changes, Inbox events, Transactions, Settlement Reports and their lines, Provider
-        Adjustments), the Payments it concerns and the Breaks related to it."""
-        with _reading(engine) as connection, _anticipated():
+        age (in seconds, from when its Banking Day's report was due until the server's now,
+        or until it was resolved) and status, the facts Reconciliation recorded, every
+        evidence row in full (Payments, state changes, Inbox events, Transactions, Settlement
+        Reports and their lines, Provider Adjustments), the Payments it concerns and the
+        Breaks related to it."""
+        with _translating_errors(), _reading(engine) as connection:
             return tools.explain_break(connection, break_id, now=clock.now())
 
     return server
@@ -140,9 +177,12 @@ def _reading(engine: Engine) -> Iterator[Connection]:
 
 
 @contextmanager
-def _anticipated() -> Iterator[None]:
-    """Turn a lookup or argument the tools refuse into a tool error the model can read."""
+def _translating_errors() -> Iterator[None]:
+    """Translate what a tool refuses (`tools.Refused`: an unknown ID, an unknowable or
+    unusable time) into a tool error the model reads, its message masked like any output.
+    Anything else propagates, and the SDK answers it with only `Error executing tool
+    <name>`, so no row data in an exception's message reaches the client."""
     try:
         yield
-    except (tools.NotFound, ValueError) as error:  # NotYetKnown is a ValueError
-        raise ToolError(str(error)) from error
+    except tools.Refused as error:
+        raise ToolError(mask_account_numbers(str(error))) from error

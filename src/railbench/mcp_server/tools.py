@@ -1,8 +1,9 @@
 """The MCP server's tools, as plain functions over a read-only database connection (SPEC §7.2).
 
 Each reads only, through SELECTs, and returns a view (`views`), so its answer is the same
-every time for the same rows: every list has a fixed order. An unknown ID or Account is a
-`NotFound`, which the server turns into a tool error the model can read. The server runs
+every time for the same rows: every list has a fixed order. A question it can't answer (an
+unknown ID or Account, a time it can't know or use) is a `Refused`, whose message is built
+from the arguments only; the server turns it into a tool error the model can read. The server runs
 each call in one REPEATABLE READ, read-only transaction, so a tool's several queries see one
 snapshot.
 """
@@ -11,11 +12,18 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, Row, or_, select
+from pydantic import BaseModel
+from sqlalchemy import ColumnElement, Connection, Row, Table, exists, or_, select
 
 from railbench.ledger.model import Person, ProviderEventActor, SystemJob, job_label
-from railbench.ledger.reads import actor_from, balance_entries, open_holds, read_balances
-from railbench.ledger.tables import accounts, entries, transactions
+from railbench.ledger.reads import (
+    actor_from,
+    balance_entries,
+    entries_with_transactions,
+    open_holds,
+    read_balances,
+)
+from railbench.ledger.tables import entries, transactions
 from railbench.mcp_server.views import (
     ActorView,
     BalanceEntryView,
@@ -36,6 +44,7 @@ from railbench.mcp_server.views import (
     TransactionView,
 )
 from railbench.payments.accounts import customer_of, ledger_key
+from railbench.payments.provider import EVENT_READERS, MalformedEvent
 from railbench.payments.state_machine import PaymentState, current_state
 from railbench.payments.tables import (
     inbox,
@@ -50,12 +59,21 @@ from railbench.reconciliation.reads import read_breaks
 from railbench.reconciliation.tables import breaks
 
 
-class NotFound(LookupError):
+class Refused(Exception):
+    """A question a tool can't answer, with a message safe to show the model: built here,
+    from the arguments, never from a row."""
+
+
+class NotFound(Refused):
     """No row has the ID, or no Account the code, a tool was asked about."""
 
 
-class NotYetKnown(ValueError):
+class NotYetKnown(Refused):
     """A balance was asked for as known at a time after now: that answer could still change."""
+
+
+class BadArgument(Refused):
+    """An argument the tool can't use, such as a time without a UTC offset."""
 
 
 def trace_payment(connection: Connection, payment_id: int) -> PaymentTrace:
@@ -68,7 +86,7 @@ def trace_payment(connection: Connection, payment_id: int) -> PaymentTrace:
         transitions.c.payment_id == payment_id, transitions.c.transaction_id.is_not(None)
     )
     entry_rows = connection.execute(
-        _entries()
+        entries_with_transactions()
         .where(
             or_(
                 # Every Ledger row a Payment's step books is keyed by the Payment.
@@ -80,9 +98,31 @@ def trace_payment(connection: Connection, payment_id: int) -> PaymentTrace:
         )
         .order_by(entries.c.recorded_at, entries.c.transaction_id, entries.c.id)
     )
+    payment = found[0]
+    # The view masks; match on the stored values.
+    provider, provider_payment_id = connection.execute(
+        select(payments.c.provider, payments.c.provider_payment_id).where(
+            payments.c.id == payment_id
+        )
+    ).one()
+    # An event applied to the Payment names it in its outcome; one never applied (it
+    # arrived before the Ledger knew the Payment, and wasn't redelivered) has no outcome, so
+    # it's found by the Provider's Payment ID read out of the stored event.
+    unapplied = [
+        row.id
+        for row in connection.execute(
+            select(inbox.c.id, inbox.c.body).where(
+                inbox.c.provider == provider,
+                ~exists().where(inbox_outcomes.c.inbox_id == inbox.c.id),
+            )
+        )
+        if _read(provider, row.body).get("provider_payment_id") == provider_payment_id
+    ]
     return PaymentTrace(
-        payment=found[0],
-        inbox_events=_inbox_events(connection, inbox_outcomes.c.payment_id == payment_id),
+        payment=payment,
+        inbox_events=_inbox_events(
+            connection, or_(inbox_outcomes.c.payment_id == payment_id, inbox.c.id.in_(unapplied))
+        ),
         state_changes=_state_changes(connection, transitions.c.payment_id == payment_id),
         entries=[_entry(row) for row in entry_rows],
     )
@@ -100,7 +140,7 @@ def explain_balance(
     known_at = now if known_at is None else known_at
     for moment in (effective_at, known_at):
         if moment.tzinfo is None or moment.utcoffset() is None:
-            raise ValueError("balance times must be timezone-aware")
+            raise BadArgument("balance times must be timezone-aware (give a UTC offset)")
     if known_at > now:
         raise NotYetKnown(f"the Ledger can't know {known_at.isoformat()} yet")
     balances = read_balances(connection, account, effective_at, known_at)
@@ -165,46 +205,16 @@ def explain_break(connection: Connection, break_id: str, now: datetime) -> Break
             state_changes=_state_changes(connection, transitions.c.id.in_(evidence.transitions)),
             inbox_events=_inbox_events(connection, inbox.c.id.in_(evidence.inbox)),
             transactions=_transactions(connection, evidence.transactions),
-            reports=[
-                ReportView(
-                    id=row.id,
-                    provider=row.provider,
-                    report_date=row.report_date,
-                    received_at=row.received_at,
-                    outcome=row.outcome,
-                    detail=row.detail,
-                )
-                for row in connection.execute(
-                    select(
-                        settlement_reports.c.id,
-                        settlement_reports.c.provider,
-                        settlement_reports.c.report_date,
-                        settlement_reports.c.received_at,
-                        settlement_reports.c.outcome,
-                        settlement_reports.c.detail,
-                    )
-                    .where(settlement_reports.c.id.in_(evidence.reports))
-                    .order_by(settlement_reports.c.id)
-                )
-            ],
-            report_lines=[
-                ReportLineView.model_validate(row._asdict())
-                for row in connection.execute(
-                    select(
-                        *(settlement_report_lines.c[name] for name in ReportLineView.model_fields)
-                    )
-                    .where(settlement_report_lines.c.id.in_(evidence.report_lines))
-                    .order_by(settlement_report_lines.c.id)
-                )
-            ],
-            provider_adjustments=[
-                ProviderAdjustmentView.model_validate(row._asdict())
-                for row in connection.execute(
-                    select(provider_adjustments)
-                    .where(provider_adjustments.c.id.in_(evidence.provider_adjustments))
-                    .order_by(provider_adjustments.c.id)
-                )
-            ],
+            reports=_rows(connection, ReportView, settlement_reports, evidence.reports),
+            report_lines=_rows(
+                connection, ReportLineView, settlement_report_lines, evidence.report_lines
+            ),
+            provider_adjustments=_rows(
+                connection,
+                ProviderAdjustmentView,
+                provider_adjustments,
+                evidence.provider_adjustments,
+            ),
         ),
         related_payments=_payments(connection, concerned),
         related_breaks=[
@@ -262,37 +272,76 @@ def _payments(connection: Connection, ids: Iterable[int]) -> list[PaymentView]:
     ]
 
 
-def _inbox_events(connection: Connection, where: Any) -> list[InboxEventView]:
-    """Inbox events, by receipt (then id), with what applying each did. Never the body or
-    headers as received."""
+def _rows[V: BaseModel](
+    connection: Connection, view: type[V], table: Table, ids: Iterable[int]
+) -> list[V]:
+    """The rows of `table` with these ids, by id, as `view`: exactly the view's columns."""
     return [
-        InboxEventView(
-            inbox_id=row.id,
-            provider=row.provider,
-            event_id=row.event_id,
-            received_at=row.received_at,
-            outcome=row.outcome,
-            detail=row.detail,
-            applied_at=row.applied_at,
-        )
+        view.model_validate(row._asdict())
         for row in connection.execute(
-            select(
-                inbox.c.id,
-                inbox.c.provider,
-                inbox.c.event_id,
-                inbox.c.received_at,
-                inbox_outcomes.c.outcome,
-                inbox_outcomes.c.detail,
-                inbox_outcomes.c.recorded_at.label("applied_at"),
-            )
-            .outerjoin(inbox_outcomes, inbox_outcomes.c.inbox_id == inbox.c.id)
-            .where(where)
-            .order_by(inbox.c.received_at, inbox.c.id)
+            select(*(table.c[name] for name in view.model_fields))
+            .where(table.c.id.in_(sorted(set(ids))))
+            .order_by(table.c.id)
         )
     ]
 
 
-def _state_changes(connection: Connection, where: Any) -> list[StateChangeView]:
+def _read(provider: str, body: bytes) -> dict[str, Any]:
+    """What an Inbox event reports, read by its Provider's reader in memory: its Provider
+    Payment ID, the state it reported and when the Provider says it happened. Empty if
+    the Provider is unknown or the body unreadable. The body itself is never returned."""
+    reader = EVENT_READERS.get(provider)
+    if reader is None:
+        return {}
+    try:
+        event = reader(body)
+    except MalformedEvent:
+        return {}
+    return {
+        "provider_payment_id": event.provider_payment_id,
+        "reported": event.reported,
+        "occurred_at": event.occurred_at,
+    }
+
+
+def _inbox_events(connection: Connection, where: ColumnElement[bool]) -> list[InboxEventView]:
+    """Inbox events, by receipt (then id), with what each reported and what applying it
+    did. Never the body or headers as received."""
+    rows = connection.execute(
+        select(
+            inbox.c.id,
+            inbox.c.provider,
+            inbox.c.event_id,
+            inbox.c.body,
+            inbox.c.received_at,
+            inbox_outcomes.c.outcome,
+            inbox_outcomes.c.detail,
+            inbox_outcomes.c.recorded_at.label("applied_at"),
+        )
+        .outerjoin(inbox_outcomes, inbox_outcomes.c.inbox_id == inbox.c.id)
+        .where(where)
+        .order_by(inbox.c.received_at, inbox.c.id)
+    )
+    views = []
+    for row in rows:
+        read = _read(row.provider, row.body)
+        views.append(
+            InboxEventView(
+                inbox_id=row.id,
+                provider=row.provider,
+                event_id=row.event_id,
+                reported=read.get("reported"),
+                occurred_at=read.get("occurred_at"),
+                received_at=row.received_at,
+                outcome=row.outcome,
+                detail=row.detail,
+                applied_at=row.applied_at,
+            )
+        )
+    return views
+
+
+def _state_changes(connection: Connection, where: ColumnElement[bool]) -> list[StateChangeView]:
     """State changes, in the order they were recorded."""
     return [
         StateChangeView(
@@ -316,7 +365,9 @@ def _transactions(connection: Connection, ids: Iterable[int]) -> list[Transactio
     wanted = sorted(set(ids))
     by_transaction: dict[int, list[EntryView]] = {}
     for row in connection.execute(
-        _entries().where(entries.c.transaction_id.in_(wanted)).order_by(entries.c.id)
+        entries_with_transactions()
+        .where(entries.c.transaction_id.in_(wanted))
+        .order_by(entries.c.id)
     ):
         by_transaction.setdefault(row.transaction_id, []).append(_entry(row))
     return [
@@ -334,18 +385,6 @@ def _transactions(connection: Connection, ids: Iterable[int]) -> list[Transactio
             select(transactions).where(transactions.c.id.in_(wanted)).order_by(transactions.c.id)
         )
     ]
-
-
-def _entries() -> Any:
-    return (
-        select(
-            entries,
-            accounts.c.code.label("account_code"),
-            transactions.c.description.label("transaction_description"),
-        )
-        .join(accounts, accounts.c.id == entries.c.account_id)
-        .join(transactions, transactions.c.id == entries.c.transaction_id)
-    )
 
 
 def _entry(row: Row[Any]) -> EntryView:

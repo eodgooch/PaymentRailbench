@@ -10,10 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
+import pytest
 from mcp import Client
 from sqlalchemy import create_engine
 
 from railbench.common.clock import ManualClock
+from railbench.mcp_server.__main__ import main
 from railbench.mcp_server.server import create_server
 
 PACKAGE = Path(__file__).parents[2] / "src" / "railbench" / "mcp_server"
@@ -81,3 +83,10 @@ def test_the_server_offers_exactly_the_read_only_tools() -> None:
     tools = anyio.run(listed)
 
     assert tools == {"explain_balance": True, "explain_break": True, "trace_payment": True}
+
+
+def test_as_of_needs_a_utc_offset(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["--as-of", "2026-09-12T00:00:00"])
+
+    assert "give a UTC offset" in capsys.readouterr().err

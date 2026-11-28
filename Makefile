@@ -17,7 +17,7 @@ help:
 	@echo "make scenario  run one Scenario (SCENARIO=scenarios/<name>.yaml [SEED=n] [KEEP=1]) against make dev's Postgres"
 	@echo "make reconcile reconcile one Banking Day (DAY=YYYY-MM-DD) in make dev's database"
 	@echo "make close-day close one Banking Day (DAY=YYYY-MM-DD OPERATOR=id [OVERRIDE_REASON=...])"
-	@echo "make mcp       run the read-only MCP server over stdio, as railbench_readonly"
+	@echo "make mcp       run the read-only MCP server over stdio, as railbench_readonly ([AS_OF=ISO time])"
 	@echo "make test      run every test (integration tests need Docker)"
 	@echo "make test-unit run the unit tests only"
 	@echo "make lint      ruff, ruff format --check, mypy --strict"
@@ -56,7 +56,7 @@ close-day:
 		$(if $(OVERRIDE_REASON),--override-reason "$(OVERRIDE_REASON)")
 
 mcp:
-	$(UV) run python -m railbench.mcp_server
+	$(UV) run python -m railbench.mcp_server $(if $(AS_OF),--as-of $(AS_OF))
 
 test:
 	$(UV) run pytest

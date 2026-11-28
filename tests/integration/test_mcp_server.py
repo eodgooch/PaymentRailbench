@@ -12,10 +12,10 @@ from typing import Any
 
 import anyio
 import pytest
+from alembic import command
 from hypothesis import HealthCheck, given, settings
-from hypothesis import strategies as st
 from mcp import Client
-from sqlalchemy import Engine, create_engine, insert, make_url, text
+from sqlalchemy import Engine, create_engine, insert, make_url, select, text
 from sqlalchemy.exc import DBAPIError
 
 from railbench.common.clock import ManualClock
@@ -40,7 +40,8 @@ from railbench.payments.tables import inbox, inbox_outcomes, payments, transitio
 from railbench.reconciliation.reads import read_breaks
 from railbench.scenarios.model import load
 from railbench.scenarios.runner import Run, fresh_database, run
-from tests.integration.helpers import unique
+from tests.account_numbers import account_numbers
+from tests.integration.helpers import alembic_config, unique
 
 pytestmark = pytest.mark.integration
 
@@ -188,7 +189,7 @@ def test_the_server_refuses_a_connection_that_could_write(
     with pytest.raises(WritableConnection, match="superuser"):
         check_read_only(engine)
     # The Ledger API's role: SELECT and INSERT.
-    with pytest.raises(WritableConnection, match=r"may change \d+ tables"):
+    with pytest.raises(WritableConnection, match=r"may change tables, views or sequences \(\d+\)"):
         check_read_only(app_engine)
 
 
@@ -323,7 +324,7 @@ def test_explain_balance_names_the_customer_and_refuses_what_it_cannot_know(
             tools.explain_balance(
                 connection, "customer:c-wren:usd", moment, AFTER_THE_NIGHT, now=moment
             )
-        with pytest.raises(ValueError, match="timezone-aware"):
+        with pytest.raises(tools.BadArgument, match="timezone-aware"):
             tools.explain_balance(
                 connection, "customer:c-wren:usd", moment.replace(tzinfo=None), None, moment
             )
@@ -402,7 +403,7 @@ def test_the_tools_answer_through_the_mcp_protocol(
                 "explain_balance",
                 {"account": "customer:c-wren:usd", "effective_at": "2026-09-10T00:00:00-04:00"},
             )
-            missing = await client.call_tool("trace_payment", {"payment_id": 999_999_999})
+            missing = await client.call_tool("trace_payment", {"payment_id": 999_999})
         return traced, balance, missing
 
     traced, balance, missing = anyio.run(calls)
@@ -415,7 +416,7 @@ def test_the_tools_answer_through_the_mcp_protocol(
     assert balance.structured_content["known_at"] == "2026-10-01T00:00:00Z"
     assert balance.structured_content["effective_at"] == "2026-09-10T04:00:00Z"
     assert missing.is_error
-    assert "no Payment 999999999" in json.dumps(missing.model_dump(mode="json"))
+    assert "no Payment 999999" in json.dumps(missing.model_dump(mode="json"))
 
 
 # No bank account number in any output, wherever one was written down.
@@ -426,10 +427,11 @@ def test_the_tools_answer_through_the_mcp_protocol(
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
-@given(number=st.text(alphabet="0123456789", min_size=8, max_size=17))
+@given(number=account_numbers)
 def test_no_tool_output_carries_a_bank_account_number(
-    database_url: str, engine: Engine, number: str
+    database_url: str, engine: Engine, number: tuple[str, str]
 ) -> None:
+    written, digits = number
     # A day no other test closes.
     clock = ManualClock(datetime(2031, 6, 11, 19, tzinfo=UTC))
     journal = Journal(engine, clock)
@@ -446,13 +448,13 @@ def test_no_tool_output_carries_a_bank_account_number(
                 idempotency_key=unique("acct"),
                 payload_fingerprint="0" * 64,
                 provider="simulator",
-                provider_payment_id=f"{unique('simpay')}_{number}",
+                provider_payment_id=f"{unique('simpay')}_{written}",
                 rail="ach",
                 direction="pull",
                 customer_account=account,
                 currency="USD",
                 amount=1_000,
-                description=f"Funding from checking {number}, routing 021000021",
+                description=f"Funding from checking {written}, routing 021000021",
                 recorded_at=now,
             )
             .returning(payments.c.id)
@@ -462,8 +464,8 @@ def test_no_tool_output_carries_a_bank_account_number(
             .values(
                 provider="simulator",
                 event_id=unique("evt"),
-                body=json.dumps({"account_number": number}).encode(),
-                headers={"x-account": number},
+                body=json.dumps({"account_number": written}).encode(),
+                headers={"x-account": written},
                 received_at=now,
             )
             .returning(inbox.c.id)
@@ -473,7 +475,7 @@ def test_no_tool_output_carries_a_bank_account_number(
                 inbox_id=inbox_id,
                 payment_id=payment_id,
                 outcome="exception",
-                detail=f"account {number} closed",
+                detail=f"account {written} closed",
                 recorded_at=now,
             )
         )
@@ -489,9 +491,9 @@ def test_no_tool_output_carries_a_bank_account_number(
     journal.post(
         NewTransaction(
             idempotency_key=ledger_key(payment_id, "pending"),
-            actor=SystemJob(name="test", version=number),
+            actor=SystemJob(name="test", version=written),
             effective_at=now,
-            description=f"Pull from account {number}",
+            description=f"Pull from account {written}",
             status=TransactionStatus.POSTED,
             entries=[
                 NewEntry(account=cash, currency="USD", amount=1_000),
@@ -500,16 +502,217 @@ def test_no_tool_output_carries_a_bank_account_number(
         )
     )
 
+    # And one the Ledger never applied, found by the Provider's Payment ID it names.
+    provider_payment_id = connection_scalar(
+        engine, select(payments.c.provider_payment_id).where(payments.c.id == payment_id)
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            insert(inbox).values(
+                provider="simulator",
+                event_id=f"{unique('evt')} {written}",
+                body=simulator_event(provider_payment_id, "submitted", now, written),
+                headers={},
+                received_at=now,
+            )
+        )
+
     readonly = read_only_engine(readonly_url(database_url))
     try:
         with readonly.connect() as connection:
-            outputs = [
-                tools.trace_payment(connection, payment_id),
-                tools.explain_balance(connection, account, now, now, now),
-            ]
+            trace = tools.trace_payment(connection, payment_id)
+            balance = tools.explain_balance(connection, account, now, now, now)
     finally:
         readonly.dispose()
 
-    for output in outputs:
-        assert number not in output.model_dump_json()
-        assert "021000021" not in output.model_dump_json()
+    assert len(trace.inbox_events) == 2
+    for output in (trace, balance):
+        dumped = output.model_dump_json()
+        assert written not in dumped
+        assert digits not in dumped
+        assert "021000021" not in dumped
+
+
+def connection_scalar(engine: Engine, query: Any) -> Any:
+    with engine.connect() as connection:
+        return connection.scalar(query)
+
+
+def simulator_event(
+    provider_payment_id: str, type_: str, occurred_at: datetime, event_id: str = ""
+) -> bytes:
+    """A Provider Event body the way the Simulator writes one."""
+    return json.dumps(
+        {
+            "event_id": event_id or unique("simevt"),
+            "type": f"payment.{type_}",
+            "occurred_at": occurred_at.isoformat(),
+            "payment": {"id": provider_payment_id},
+        }
+    ).encode()
+
+
+# The startup check, against a throwaway copy of the role given one way to write each.
+
+
+@pytest.fixture
+def probe(database_url: str, engine: Engine) -> Iterator[tuple[str, Engine]]:
+    """A login role granted exactly what railbench_readonly is, and its engine."""
+    role, password = f"mcp_probe_{secrets.token_hex(4)}", secrets.token_hex(16)
+    with engine.begin() as connection:
+        connection.execute(text(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
+        for schema in READ_SCHEMAS:
+            connection.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO {role}"))
+            connection.execute(text(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"))
+    url = make_url(database_url).set(username=role, password=password)
+    probe_engine = read_only_engine(url.render_as_string(hide_password=False))
+    yield role, probe_engine
+    probe_engine.dispose()
+    with engine.begin() as connection:
+        connection.execute(text(f"DROP FUNCTION IF EXISTS public.{role}_definer()"))
+        connection.execute(text(f"DROP OWNED BY {role}"))
+        connection.execute(text(f"DROP ROLE {role}"))
+
+
+WAYS_TO_WRITE = {
+    "column INSERT": ("GRANT INSERT (code) ON ledger.accounts TO {role}", "may change"),
+    "column UPDATE": ("GRANT UPDATE (description) ON ledger.transactions TO {role}", "may change"),
+    "CREATE on the database": ("GRANT CREATE ON DATABASE {database} TO {role}", "this database"),
+    "TEMPORARY on the database": (
+        "GRANT TEMPORARY ON DATABASE {database} TO {role}",
+        "temporary tables",
+    ),
+    "CREATE on a schema": ("GRANT CREATE ON SCHEMA payments TO {role}", "create in schemas"),
+    "a SECURITY DEFINER function": (
+        "CREATE FUNCTION public.{role}_definer() RETURNS int LANGUAGE sql SECURITY DEFINER "
+        "AS 'SELECT 1'",
+        "SECURITY DEFINER",
+    ),
+    "membership of the app role": ("GRANT railbench_app TO {role}", "member of railbench_app"),
+}
+
+
+@pytest.mark.parametrize("way", sorted(WAYS_TO_WRITE))
+def test_the_server_refuses_a_role_with_any_way_to_write(
+    database_url: str, engine: Engine, probe: tuple[str, Engine], way: str
+) -> None:
+    role, probe_engine = probe
+    check_read_only(probe_engine)  # exactly the read-only role's grants: accepted
+    grant, problem = WAYS_TO_WRITE[way]
+
+    with engine.begin() as connection:
+        connection.execute(text(grant.format(role=role, database=make_url(database_url).database)))
+
+    with pytest.raises(WritableConnection, match=problem):
+        check_read_only(probe_engine)
+
+
+def test_migration_0012_keeps_a_role_another_database_uses_and_resets_it_on_upgrade(
+    database_url: str, engine: Engine
+) -> None:
+    config = alembic_config(database_url)
+    with fresh_database(database_url, prefix="other"):
+        with engine.begin() as connection:
+            connection.execute(text(f"ALTER ROLE {READONLY_ROLE} CREATEDB INHERIT"))
+        command.downgrade(config, "0011")
+        with engine.connect() as connection:
+            kept = connection.execute(
+                text("SELECT rolcreatedb FROM pg_roles WHERE rolname = :role"),
+                {"role": READONLY_ROLE},
+            ).one_or_none()
+        assert kept is not None  # the other database still grants it SELECT
+
+        command.upgrade(config, "head")
+
+    with engine.connect() as connection:
+        role = connection.execute(
+            text(
+                "SELECT rolcanlogin, rolcreatedb, rolinherit, rolsuper FROM pg_roles "
+                "WHERE rolname = :role"
+            ),
+            {"role": READONLY_ROLE},
+        ).one()
+    assert tuple(role) == (True, False, False, False)
+    readonly = read_only_engine(readonly_url(database_url))
+    try:
+        check_read_only(readonly)
+        with readonly.connect() as connection:
+            connection.execute(text("SELECT count(*) FROM ledger.entries"))
+    finally:
+        readonly.dispose()
+
+
+# Errors: what the tools refuse reaches the model, masked; anything else, nothing of it.
+
+
+def test_a_refusal_is_masked_and_any_other_error_reveals_nothing(
+    readonly_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = create_server(readonly_engine, ManualClock(AFTER_THE_NIGHT))
+
+    def refused(connection: Any, payment_id: int) -> Any:
+        raise tools.NotFound(f"no Payment for account 4111111111111111 ({payment_id})")
+
+    def crashed(connection: Any, payment_id: int) -> Any:
+        raise ValueError("row (42, 'checking 4111111111111111', 'Avery Quill')")
+
+    async def call() -> str:
+        async with Client(server) as client:
+            result = await client.call_tool("trace_payment", {"payment_id": 1})
+        assert result.is_error
+        return json.dumps(result.model_dump(mode="json"))
+
+    monkeypatch.setattr(tools, "trace_payment", refused)
+    answered = anyio.run(call)
+    assert "no Payment for account ****1111 (1)" in answered
+    assert "4111111111111111" not in answered
+
+    monkeypatch.setattr(tools, "trace_payment", crashed)
+    answered = anyio.run(call)
+    assert "Error executing tool trace_payment" in answered
+    assert "4111111111111111" not in answered
+    assert "Avery" not in answered
+    assert "row" not in answered
+
+
+# Every Inbox event about a Payment, applied or not, out of order or not.
+
+
+def test_trace_payment_includes_out_of_order_and_never_applied_events(
+    database_url: str, tmp_path: Path
+) -> None:
+    scenario = load(SCENARIOS / "ach-pull-out-of-order.yaml")
+    with fresh_database(database_url, prefix="mcp") as url:
+        found = run(scenario, url, manifest_path=tmp_path / "manifest.json")
+        cleo = found.payments["cleo-funding"]
+        owner = create_engine(url)
+        provider_payment_id = connection_scalar(
+            owner, select(payments.c.provider_payment_id).where(payments.c.id == cleo)
+        )
+        late = datetime(2026, 9, 20, tzinfo=UTC)
+        with owner.begin() as connection:
+            # Arrived before the Ledger knew the Payment, and never redelivered: no outcome.
+            connection.execute(
+                insert(inbox).values(
+                    provider="simulator",
+                    event_id=unique("simevt"),
+                    body=simulator_event(provider_payment_id, "declined", late),
+                    headers={},
+                    received_at=late,
+                )
+            )
+        owner.dispose()
+        readonly = read_only_engine(readonly_url(url))
+        try:
+            with readonly.connect() as connection:
+                trace = tools.trace_payment(connection, cleo)
+        finally:
+            readonly.dispose()
+
+    events = [(e.reported, e.outcome) for e in trace.inbox_events]
+    # The settlement was delivered before the submission it follows (the Fault), so the
+    # submission came second and was stale.
+    assert events == [("settled", "applied"), ("submitted", "stale"), ("declined", None)]
+    received = [e.received_at for e in trace.inbox_events]
+    assert received == sorted(received)
+    assert trace.inbox_events[0].occurred_at is not None

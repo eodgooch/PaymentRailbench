@@ -63,6 +63,22 @@ def read_balances(
     )
 
 
+def entries_with_transactions() -> Select[Any]:
+    """Entries with their Account's code (`account_code`) and their Transaction's
+    description, status and `reverses_id`, to filter and order as needed."""
+    return (
+        select(
+            entries,
+            accounts.c.code.label("account_code"),
+            transactions.c.description.label("transaction_description"),
+            transactions.c.status.label("transaction_status"),
+            transactions.c.reverses_id,
+        )
+        .join(transactions, transactions.c.id == entries.c.transaction_id)
+        .join(accounts, accounts.c.id == entries.c.account_id)
+    )
+
+
 def balance_entries(
     connection: Connection, code: str, effective_at: datetime, known_at: datetime
 ) -> list[Row[Any]]:
@@ -71,16 +87,8 @@ def balance_entries(
     whether it counts as settled (`settled`): Posted if so, Pending if not."""
     return list(
         connection.execute(
-            select(
-                entries,
-                accounts.c.code.label("account_code"),
-                transactions.c.description.label("transaction_description"),
-                transactions.c.status.label("transaction_status"),
-                transactions.c.reverses_id,
-                _settled(effective_at, known_at).label("settled"),
-            )
-            .join(transactions, transactions.c.id == entries.c.transaction_id)
-            .join(accounts, accounts.c.id == entries.c.account_id)
+            entries_with_transactions()
+            .add_columns(_settled(effective_at, known_at).label("settled"))
             .where(
                 accounts.c.code == code,
                 entries.c.effective_at <= effective_at,
