@@ -39,6 +39,7 @@ from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
+    initialize,
     invariant,
     precondition,
     rule,
@@ -220,13 +221,35 @@ class AchPullMachine(RuleBasedStateMachine):
             story.append(Event(f"evt-{key}-returned", "returned", returned_at))
         self.pulls.append(Pull(created.id, created.provider_payment_id, customer, amount, story))
 
+    @initialize(
+        amount=st.integers(min_value=1, max_value=10**9),
+        settles_after=st.integers(min_value=60, max_value=3 * 24 * 3600),
+        returned_after=st.integers(min_value=0, max_value=10 * 24 * 3600),
+    )
+    def originate_one_that_is_returned(
+        self, amount: int, settles_after: int, returned_after: int
+    ) -> None:
+        """Every example starts with a pull settled out of order (its settlement first, then
+        its submission, stale) and waiting for its Return, which the rules deliver some time
+        later, or not. Left to the draws, a stale event and a Return applied after its
+        settlement were rare enough that whether a run exercised them at all turned on
+        unrelated code: since Hypothesis 6.13x, a derandomized run draws differently with
+        the literal constants of every loaded local module."""
+        self.originate(amount, "settled", None, settles_after, returned_after)
+        pull = self.pulls[-1]
+        submitted, settled, _returned = pull.events
+        self._deliver(pull, settled, wait=1)
+        self._deliver(pull, submitted, wait=1)
+
     @precondition(lambda self: self.pulls)
     @rule(data=st.data(), wait=st.integers(min_value=1, max_value=36 * 3600))
     def deliver(self, data: st.DataObject, wait: int) -> None:
         """Deliver any of the Provider's events, in any order, again if it was already sent,
         after some time (never before it happened)."""
         pull = data.draw(st.sampled_from(self.pulls))
-        event = data.draw(st.sampled_from(pull.events))
+        self._deliver(pull, data.draw(st.sampled_from(pull.events)), wait)
+
+    def _deliver(self, pull: Pull, event: Event, wait: int) -> None:
         self.clock.set(max(self.clock.now(), event.occurred_at) + timedelta(seconds=wait))
         before = self._ledger_rows()
         expected = expected_outcome(pull.reached, event.type) if not event.delivered else None
