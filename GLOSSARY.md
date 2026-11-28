@@ -87,8 +87,11 @@ When the Ledger learned of an Entry. A balance "as known on Tuesday" counts only
 _Avoid_: Created at (ambiguous)
 
 **Daily Close**:
-Locking a Banking Day once it's reconciled. Nothing new can take effect inside a closed day; later corrections take effect on the next open day and name the closed day they relate to.
+Locking a Banking Day once it's reconciled, or by an override with its reason, by a person. Nothing new can take effect inside a closed day (its date in New York); later corrections take effect on the next open day and name the closed day they relate to.
 _Avoid_: End of day, EOD
+
+**Next open day**:
+For a correction of a closed day, the first Banking Day after it that isn't closed. The correction takes effect at its start, midnight New York.
 
 ## Lending and advances
 
