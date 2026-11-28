@@ -12,6 +12,7 @@ from typing import Any, NoReturn
 from uuid import uuid4
 
 import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select
@@ -38,6 +39,9 @@ from railbench.payments.tables import inbox
 from tests.integration.helpers import unique
 
 pytestmark = pytest.mark.integration
+
+# What a Starlette TestClient returns: it runs on httpx2, the Ledger's own clients on httpx.
+ClientResponse = httpx2.Response
 
 SECRET = "inbox-test-secret"
 SUBMITTED_AT = datetime(2026, 9, 3, 19, 0, tzinfo=UTC)
@@ -122,9 +126,9 @@ def deliver(
     occurred_at: datetime = SUBMITTED_AT,
     event_id: str = "",
     secret: str = SECRET,
-) -> httpx.Response:
+) -> ClientResponse:
     body = event_body(payment, type_, occurred_at, event_id or f"evt_{uuid4().hex}")
-    response: httpx.Response = client.post(
+    response: ClientResponse = client.post(
         "/providers/simulator/events",
         content=body,
         headers={SIGNATURE_HEADER: sign(secret, body, clock.now())},
@@ -631,7 +635,7 @@ def deliver_return(
     occurred_at: datetime,
     code: str = "R10",
     event_id: str = "",
-) -> httpx.Response:
+) -> ClientResponse:
     body = json.dumps(
         {
             "event_id": event_id or f"evt_{uuid4().hex}",
@@ -641,7 +645,7 @@ def deliver_return(
             "return": {"code": code, "reason": "a reason"},
         }
     ).encode()
-    response: httpx.Response = client.post(
+    response: ClientResponse = client.post(
         "/providers/simulator/events",
         content=body,
         headers={SIGNATURE_HEADER: sign(SECRET, body, clock.now())},

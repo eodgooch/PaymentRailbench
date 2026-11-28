@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, create_engine, select
+from sqlalchemy import Engine, create_engine, make_url, select, text
 
 from railbench.common.db import LEDGER_APP_ROLE, make_engine
 from railbench.payments.tables import inbox
@@ -206,6 +206,22 @@ def test_a_scenario_refuses_a_database_that_is_not_fresh(
         run(load(SCENARIOS / "ach-pull-duplicates.yaml"), url, manifest_path=manifests / "d.json")
         with pytest.raises(DatabaseNotFresh, match=r"simulator\.settlement_reports"):
             run(load(SCENARIOS / "ach-pull-random-faults.yaml"), url, manifest_path=manifests / "x")
+
+
+def test_a_fresh_database_can_be_kept_to_look_at_later(database_url: str, engine: Engine) -> None:
+    with fresh_database(database_url, keep=True) as url:
+        name = make_url(url).database
+    try:
+        with engine.connect() as connection:
+            kept = connection.scalar(
+                text("SELECT count(*) FROM pg_database WHERE datname = :name"), {"name": name}
+            )
+        assert kept == 1
+    finally:
+        admin = create_engine(database_url, isolation_level="AUTOCOMMIT")
+        with admin.connect() as connection:
+            connection.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+        admin.dispose()
 
 
 ALL_FAULTS = Scenario.model_validate(

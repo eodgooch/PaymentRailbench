@@ -330,9 +330,10 @@ def alembic_config(url: str) -> Config:
 
 
 @contextmanager
-def fresh_database(server_url: str, prefix: str = "scenario") -> Iterator[str]:
+def fresh_database(server_url: str, prefix: str = "scenario", keep: bool = False) -> Iterator[str]:
     """A new, migrated database on the Postgres server at `server_url` (whose user may
-    create databases), dropped afterwards. Yields its URL."""
+    create databases), dropped afterwards unless `keep` (to look at it later, say through
+    the MCP server). Yields its URL."""
     name = f"{prefix}_{uuid4().hex[:10]}"
     admin = create_engine(server_url, isolation_level="AUTOCOMMIT")
     try:
@@ -342,6 +343,7 @@ def fresh_database(server_url: str, prefix: str = "scenario") -> Iterator[str]:
         command.upgrade(alembic_config(url), "head")
         yield url
     finally:
-        with admin.connect() as connection:
-            connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        if not keep:
+            with admin.connect() as connection:
+                connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
