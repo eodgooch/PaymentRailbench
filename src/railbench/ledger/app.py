@@ -37,6 +37,13 @@ then oldest; `GET /breaks/{id}` reads one with its evidence and related Breaks;
 or a reason (a retry 200, otherwise 409). `GET /reconciliations/{provider}/{date}` says
 whether the day is reconciled and what's unresolved, and `POST` to it reconciles the day
 (or re-runs it, finding the same Breaks; 409 until it's ready, 404 for another Provider).
+
+Daily Close (`railbench.daily_close`, ADR 0016): `POST /daily-closes/{date}` closes a Banking
+Day, by a person, once it has ended, every Provider has reconciled it and its open Breaks'
+exposure is within DAILY_CLOSE_THRESHOLD_CENTS, or with an override and its reason (201; a
+retry 200; refused or closed otherwise 409). `GET /daily-closes` lists the closed days and
+`GET /daily-closes/{date}` reads one (404 while it's open). A write taking effect inside a
+closed day is refused 422; a correction names the closed day in `relates_to_day`.
 """
 
 import logging
@@ -56,6 +63,14 @@ from railbench.common.service import create_service_app
 from railbench.common.settings import Settings
 from railbench.common.signing import BadSignature
 from railbench.common.ticker import ticking
+from railbench.daily_close.model import DailyClose, NewDailyClose
+from railbench.daily_close.service import (
+    AlreadyClosed,
+    CloseRefused,
+    DailyCloseError,
+    DailyCloseNotFound,
+    DailyCloses,
+)
 from railbench.ledger.journal import Conflict, Journal, LedgerError, NotFound, Rejected
 from railbench.ledger.model import (
     Account,
@@ -180,6 +195,20 @@ def get_reconciliation(request: Request) -> Reconciliation:
 
 ReconciliationDep = Annotated[Reconciliation, Depends(get_reconciliation)]
 
+
+def get_daily_closes(request: Request) -> DailyCloses:
+    closes: DailyCloses = request.app.state.daily_closes
+    return closes
+
+
+DailyClosesDep = Annotated[DailyCloses, Depends(get_daily_closes)]
+
+DAILY_CLOSE_ERROR_STATUS = {
+    DailyCloseNotFound: status.HTTP_404_NOT_FOUND,
+    AlreadyClosed: status.HTTP_409_CONFLICT,
+    CloseRefused: status.HTTP_409_CONFLICT,
+}
+
 RECONCILIATION_ERROR_STATUS = {
     BreakNotFound: status.HTTP_404_NOT_FOUND,
     NotReconciledHere: status.HTTP_404_NOT_FOUND,
@@ -212,6 +241,9 @@ def create_app(
     reconciliation = Reconciliation(
         engine, clock, provider, settle=timedelta(seconds=settings.reconciliation_settle_seconds)
     )
+    daily_closes = DailyCloses(
+        engine, clock, [reconciliation], threshold_cents=settings.daily_close_threshold_cents
+    )
     marketplace = Marketplace(
         engine,
         clock,
@@ -243,6 +275,7 @@ def create_app(
     app.state.marketplace = marketplace
     app.state.reports = reports
     app.state.reconciliation = reconciliation
+    app.state.daily_closes = daily_closes
     app.state.provider = provider
 
     @app.exception_handler(LedgerError)
@@ -262,6 +295,11 @@ def create_app(
     @app.exception_handler(ReconciliationError)
     def reconciliation_error(_request: Request, error: ReconciliationError) -> JSONResponse:
         code = RECONCILIATION_ERROR_STATUS.get(type(error), status.HTTP_422_UNPROCESSABLE_CONTENT)
+        return JSONResponse(status_code=code, content={"detail": str(error)})
+
+    @app.exception_handler(DailyCloseError)
+    def daily_close_error(_request: Request, error: DailyCloseError) -> JSONResponse:
+        code = DAILY_CLOSE_ERROR_STATUS.get(type(error), status.HTTP_422_UNPROCESSABLE_CONTENT)
         return JSONResponse(status_code=code, content={"detail": str(error)})
 
     @app.exception_handler(ProviderError)
@@ -449,6 +487,25 @@ def create_app(
         provider: str, banking_day: date, reconciliation: ReconciliationDep
     ) -> RunView:
         return reconciliation.reconcile(ReportDay(provider, banking_day))
+
+    @app.post(
+        "/daily-closes/{banking_day}",
+        status_code=status.HTTP_201_CREATED,
+        responses={200: {"description": "A retry: the close", "model": DailyClose}},
+    )
+    def close_day(
+        banking_day: date, new: NewDailyClose, closes: DailyClosesDep, response: Response
+    ) -> DailyClose:
+        closed, replayed = closes.close(banking_day, new)
+        return _respond(replayed, closed, response, location=f"/daily-closes/{banking_day}")
+
+    @app.get("/daily-closes")
+    def list_daily_closes(closes: DailyClosesDep) -> list[DailyClose]:
+        return closes.closes()
+
+    @app.get("/daily-closes/{banking_day}")
+    def get_daily_close(banking_day: date, closes: DailyClosesDep) -> DailyClose:
+        return closes.find(banking_day)
 
     @app.post("/providers/{provider}/events", responses={401: {}, 400: {}, 503: {}})
     async def receive_event(provider: str, request: Request, payments: PaymentsDep) -> Receipt:

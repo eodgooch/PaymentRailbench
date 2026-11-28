@@ -26,7 +26,8 @@ reads its own reports), and never reads the Fault Manifest: it may not import
 `railbench.scenarios`, and the app role can't read the `simulator` schema.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol
@@ -313,11 +314,12 @@ class Reconciliation:
             raise BreakNotFound(f"no Break {identity}")
         return found[0]
 
-    def day_status(self, report_day_: ReportDay) -> DayStatus:
+    def day_status(self, report_day_: ReportDay, connection: Connection | None = None) -> DayStatus:
         """Whether the Provider's Banking Day is reconciled, and its unresolved Breaks:
-        how many, and their total exposure per currency (for Daily Close, SPEC §3.4)."""
+        how many, and their total exposure per currency (for Daily Close, SPEC §3.4). Read
+        on `connection` when given, so Daily Close reads it in its own transaction."""
         self._check(report_day_)
-        with self._engine.connect() as connection:
+        with self._reading(connection) as connection:
             reconciled = _run_id(connection, report_day_) is not None
             rows = connection.execute(
                 select(breaks.c.currency, breaks.c.exposure, break_resolutions.c.id)
@@ -379,6 +381,14 @@ class Reconciliation:
         return resolved, replayed
 
     # Reading the stored reports
+
+    @contextmanager
+    def _reading(self, connection: Connection | None) -> Iterator[Connection]:
+        if connection is not None:
+            yield connection
+        else:
+            with self._engine.connect() as fresh:
+                yield fresh
 
     def _check(self, report_day_: ReportDay) -> None:
         if report_day_.provider != self.provider:

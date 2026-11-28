@@ -1,4 +1,4 @@
-.PHONY: help dev down logs migrate scenario reconcile test test-unit lint fmt hooks
+.PHONY: help dev down logs migrate scenario reconcile close-day test test-unit lint fmt hooks
 
 UV ?= uv
 # Host ports, overridable when something else already listens on them.
@@ -12,6 +12,7 @@ help:
 	@echo "make logs      follow the stack's logs"
 	@echo "make scenario  run one Scenario (SCENARIO=scenarios/<name>.yaml [SEED=n]) against make dev's Postgres"
 	@echo "make reconcile reconcile one Banking Day (DAY=YYYY-MM-DD) in make dev's database"
+	@echo "make close-day close one Banking Day (DAY=YYYY-MM-DD OPERATOR=id [OVERRIDE_REASON=...])"
 	@echo "make test      run every test (integration tests need Docker)"
 	@echo "make test-unit run the unit tests only"
 	@echo "make lint      ruff, ruff format --check, mypy --strict"
@@ -38,6 +39,10 @@ scenario:
 
 reconcile:
 	$(UV) run python -m railbench.reconciliation reconcile $(DAY)
+
+close-day:
+	$(UV) run python -m railbench.daily_close close-day $(DAY) --operator "$(OPERATOR)" \
+		$(if $(OVERRIDE_REASON),--override-reason "$(OVERRIDE_REASON)")
 
 test:
 	$(UV) run pytest

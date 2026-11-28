@@ -23,11 +23,21 @@ class LockSpace(IntEnum):
     REPORT = 9  # ingesting one Provider's Settlement Report for one Banking Day (Payments)
     RECONCILIATION = 10  # reconciling one Provider's Banking Day (Reconciliation)
     BREAK = 11  # resolving one Break (Reconciliation)
+    # One Banking Day, keyed by days since 1970-01-01: shared by every write with an
+    # Effective Time in it, exclusive for closing it (Daily Close). Migration 0011's
+    # triggers take it by this number too, so it must never change.
+    DAILY_CLOSE = 12
 
 
 def lock(connection: Connection, space: LockSpace, key: int) -> None:
     """Hold `(space, key)` until the current transaction ends."""
     connection.execute(select(func.pg_advisory_xact_lock(int(space), key % INT4_MAX)))
+
+
+def lock_shared(connection: Connection, space: LockSpace, key: int) -> None:
+    """Hold `(space, key)` shared until the current transaction ends: any number of shared
+    holders at once, but none while another transaction holds it exclusively."""
+    connection.execute(select(func.pg_advisory_xact_lock_shared(int(space), key % INT4_MAX)))
 
 
 def lock_name(connection: Connection, space: LockSpace, name: str) -> None:

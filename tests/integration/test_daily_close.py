@@ -1,0 +1,645 @@
+"""Daily Close (SPEC §3.4, ADR 0016): a closed Banking Day takes nothing new, in the Journal
+and in the database, without racing the close; a correction takes effect on the next open
+day and names the closed one; a day closes only when Reconciliation lets it or with an
+override, by a person; and a Provider Adjustment decided after its day closed is booked
+that way, in a Scenario that replays exactly.
+
+Closing a day is permanent, so these tests run in databases of their own: one for the
+Journal's checks, where each test closes Banking Days no other test uses, and one holding
+the Settlement Report Faults Scenario, whose reconciled days the close rules are tried on.
+"""
+
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+
+import psycopg.errors
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, create_engine, select, text
+from sqlalchemy.exc import DBAPIError
+
+from railbench.common.calendar import at_new_york, banking_day_starts, banking_days_from
+from railbench.common.clock import ManualClock
+from railbench.common.db import LEDGER_APP_ROLE, make_engine
+from railbench.daily_close import __main__ as cli
+from railbench.daily_close.model import Closer, NewDailyClose, Override
+from railbench.daily_close.service import (
+    AlreadyClosed,
+    CloseRefused,
+    DailyCloseNotFound,
+    DailyCloses,
+)
+from railbench.ledger.app import create_app as create_ledger_app
+from railbench.ledger.journal import DayClosed, Journal, NotAClosedDay
+from railbench.ledger.model import (
+    AccountType,
+    NewAccount,
+    NewEntry,
+    NewHold,
+    NewTransaction,
+    ReleaseRequest,
+    ReversalRequest,
+    SettlementRequest,
+    SystemJob,
+    TransactionStatus,
+)
+from railbench.ledger.tables import entries
+from railbench.reconciliation.matching import BreakType
+from railbench.reconciliation.model import NewResolution, Resolver
+from railbench.reconciliation.service import CsvReports, Reconciliation
+from railbench.scenarios.model import load
+from railbench.scenarios.replay import RecordedProvider
+from railbench.scenarios.runner import fresh_database, run
+from tests.integration.helpers import unique
+
+pytestmark = pytest.mark.integration
+
+SCENARIOS = Path(__file__).parents[2] / "scenarios"
+JOB = SystemJob(name="daily-close-test", version="1.0.0")
+MARISOL = Closer(operator_id="op-marisol")
+OVERRIDE = NewDailyClose(actor=MARISOL, override=Override(reason="closing it for a test"))
+# Banking Days no other test in the module closes, one or more per test.
+_DAYS = banking_days_from(date(2031, 1, 6))
+# Well after every day the tests close, so each has ended.
+LATER = datetime(2032, 1, 1, tzinfo=UTC)
+
+
+def a_day() -> date:
+    return next(_DAYS)
+
+
+def noon(day: date) -> datetime:
+    return at_new_york(day, time(12))
+
+
+@dataclass
+class Ledger:
+    """A database of the module's own, with the app role's Journal and Daily Close."""
+
+    owner: Engine
+    app: Engine
+    clock: ManualClock
+    journal: Journal
+    closes: DailyCloses
+
+    def close(self, day: date) -> None:
+        self.closes.close(day, OVERRIDE)
+
+    def accounts(self) -> tuple[str, str]:
+        clearing, customer = unique("clearing"), unique("customer")
+        self.journal.open_account(NewAccount(code=clearing, type=AccountType.ASSET, currency="USD"))
+        self.journal.open_account(
+            NewAccount(code=customer, type=AccountType.LIABILITY, currency="USD")
+        )
+        return clearing, customer
+
+    def transaction(
+        self, at: datetime, status: TransactionStatus = TransactionStatus.POSTED, **extra: Any
+    ) -> NewTransaction:
+        clearing, customer = self.accounts()
+        return NewTransaction(
+            idempotency_key=unique("txn"),
+            actor=JOB,
+            effective_at=at,
+            status=status,
+            entries=[
+                NewEntry(account=clearing, currency="USD", amount=700),
+                NewEntry(account=customer, currency="USD", amount=-700),
+            ],
+            **extra,
+        )
+
+
+@pytest.fixture(scope="module")
+def ledger(database_url: str) -> Iterator[Ledger]:
+    with fresh_database(database_url, prefix="close") as url:
+        owner, app = create_engine(url), make_engine(url, role=LEDGER_APP_ROLE)
+        clock = ManualClock(LATER)
+        try:
+            yield Ledger(
+                owner,
+                app,
+                clock,
+                Journal(app, clock),
+                DailyCloses(app, clock, [Reconciliation(app, clock, CsvReports("simulator"))], 0),
+            )
+        finally:
+            app.dispose()
+            owner.dispose()
+
+
+# The Journal refuses a closed day.
+
+
+def test_posting_an_entry_inside_a_closed_day_fails_and_the_next_day_is_open(
+    ledger: Ledger,
+) -> None:
+    day, following = a_day(), a_day()
+    ledger.close(day)
+
+    with pytest.raises(DayClosed, match=f"Banking Day {day} is closed"):
+        ledger.journal.post(ledger.transaction(noon(day)))
+    with pytest.raises(DayClosed):  # its first and last instants are inside it
+        ledger.journal.post(ledger.transaction(banking_day_starts(day)))
+    with pytest.raises(DayClosed):
+        ledger.journal.post(
+            ledger.transaction(banking_day_starts(day + timedelta(days=1)) - timedelta(seconds=1))
+        )
+
+    posted = ledger.journal.post(ledger.transaction(banking_day_starts(following)))
+    assert posted.transaction.relates_to_day is None
+
+
+def test_settling_holding_and_releasing_inside_a_closed_day_fail(ledger: Ledger) -> None:
+    before, day = a_day(), a_day()
+    pending = ledger.journal.post(
+        ledger.transaction(noon(before), TransactionStatus.PENDING)
+    ).transaction
+    customer = pending.entries[1].account
+    hold = ledger.journal.place_hold(
+        NewHold(
+            idempotency_key=unique("hold"),
+            actor=JOB,
+            effective_at=noon(before),
+            account=customer,
+            currency="USD",
+            amount=100,
+        )
+    ).hold
+    ledger.close(day)
+
+    with pytest.raises(DayClosed):
+        ledger.journal.settle(
+            pending.id,
+            SettlementRequest(idempotency_key=unique("s"), actor=JOB, effective_at=noon(day)),
+        )
+    with pytest.raises(DayClosed):
+        ledger.journal.place_hold(
+            NewHold(
+                idempotency_key=unique("hold"),
+                actor=JOB,
+                effective_at=noon(day),
+                account=customer,
+                currency="USD",
+                amount=100,
+            )
+        )
+    with pytest.raises(DayClosed):
+        ledger.journal.release_hold(
+            hold.id,
+            ReleaseRequest(idempotency_key=unique("r"), actor=JOB, effective_at=noon(day)),
+        )
+    assert ledger.journal.hold(hold.id).ended is None
+    assert ledger.journal.transaction(pending.id).settlement is None
+
+
+def test_a_retry_of_something_written_before_the_close_still_returns_the_original(
+    ledger: Ledger,
+) -> None:
+    day = a_day()
+    new = ledger.transaction(noon(day))
+    original = ledger.journal.post(new).transaction
+    hold = NewHold(
+        idempotency_key=unique("hold"),
+        actor=JOB,
+        effective_at=noon(day),
+        account=original.entries[1].account,
+        currency="USD",
+        amount=100,
+    )
+    placed = ledger.journal.place_hold(hold).hold
+    ledger.close(day)
+
+    again = ledger.journal.post(new)
+    held = ledger.journal.place_hold(hold)
+
+    assert (again.replayed, again.transaction) == (True, original)
+    assert (held.replayed, held.hold) == (True, placed)
+
+
+def test_a_correction_takes_effect_on_the_next_open_day_and_names_the_closed_one(
+    ledger: Ledger,
+) -> None:
+    day, also_closed, following = a_day(), a_day(), a_day()
+    ledger.close(day)
+    ledger.close(also_closed)
+
+    placed = ledger.journal.placement(noon(day))
+    corrected = ledger.journal.post(
+        ledger.transaction(placed.effective_at, relates_to_day=placed.relates_to_day)
+    ).transaction
+
+    assert placed.effective_at == banking_day_starts(following)
+    assert corrected.relates_to_day == day
+    assert {entry.effective_at for entry in corrected.entries} == {banking_day_starts(following)}
+    assert ledger.journal.placement(noon(following)).relates_to_day is None
+
+
+def test_a_correction_must_name_a_closed_day_before_its_own(ledger: Ledger) -> None:
+    open_day, day, following = a_day(), a_day(), a_day()
+    ledger.close(day)
+
+    with pytest.raises(NotAClosedDay, match="not a closed Banking Day"):
+        ledger.journal.post(ledger.transaction(noon(following), relates_to_day=open_day))
+    with pytest.raises(NotAClosedDay, match="after it"):
+        ledger.journal.post(ledger.transaction(noon(open_day), relates_to_day=day))
+
+
+def test_reversing_a_transaction_from_a_closed_day_is_a_correction(ledger: Ledger) -> None:
+    day = a_day()
+    original = ledger.journal.post(ledger.transaction(noon(day))).transaction
+    ledger.close(day)
+
+    with pytest.raises(DayClosed):
+        ledger.journal.reverse(
+            original.id,
+            ReversalRequest(idempotency_key=unique("rev"), actor=JOB, effective_at=noon(day)),
+        )
+    placed = ledger.journal.placement(noon(day))
+    reversal = ledger.journal.reverse(
+        original.id,
+        ReversalRequest(
+            idempotency_key=unique("rev"),
+            actor=JOB,
+            effective_at=placed.effective_at,
+            relates_to_day=placed.relates_to_day,
+        ),
+    ).transaction
+
+    assert (reversal.reverses, reversal.relates_to_day) == (original.id, day)
+
+
+def test_the_api_refuses_a_transaction_inside_a_closed_day(ledger: Ledger) -> None:
+    day = a_day()
+    ledger.close(day)
+    client = TestClient(
+        create_ledger_app(ledger.app, ledger.clock, provider=RecordedProvider("simulator", {}))
+    )
+
+    refused = client.post(
+        "/transactions", json=ledger.transaction(noon(day)).model_dump(mode="json")
+    )
+
+    assert refused.status_code == 422
+    assert "closed" in refused.json()["detail"]
+
+
+# The database refuses a closed day too, whoever writes.
+
+
+def test_the_database_refuses_an_entry_inside_a_closed_day_even_from_the_owner(
+    ledger: Ledger,
+) -> None:
+    day = a_day()
+    posted = ledger.journal.post(ledger.transaction(noon(a_day()))).transaction
+    ledger.close(day)
+
+    with pytest.raises(DBAPIError) as raised, ledger.owner.begin() as connection:
+        _insert_entry(connection, posted.id, noon(day))
+
+    assert type(raised.value.orig) is psycopg.errors.CheckViolation
+    assert raised.value.orig.diag.constraint_name == "effective_in_closed_day"
+
+
+def test_the_database_holds_a_correction_to_a_closed_day_before_its_own(ledger: Ledger) -> None:
+    open_day, day = a_day(), a_day()
+    ledger.close(day)
+
+    with pytest.raises(DBAPIError) as raised, ledger.owner.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO ledger.transactions (idempotency_key, payload_fingerprint, "
+                "status, recorded_at, relates_to_day) VALUES (:key, :fp, 'posted', :at, :day)"
+            ),
+            {"key": unique("raw"), "fp": "0" * 64, "at": LATER, "day": open_day},
+        )
+    assert type(raised.value.orig) is psycopg.errors.ForeignKeyViolation
+
+
+EDITS = {
+    "update": "UPDATE ledger.daily_closes SET override_reason = 'edited'",
+    "delete": "DELETE FROM ledger.daily_closes",
+    "truncate": "TRUNCATE ledger.daily_closes CASCADE",
+}
+
+
+@pytest.mark.parametrize("edit", sorted(EDITS))
+def test_daily_closes_are_append_only(ledger: Ledger, edit: str) -> None:
+    ledger.close(a_day())
+
+    with pytest.raises(DBAPIError) as as_app, ledger.app.begin() as connection:
+        connection.execute(text(EDITS[edit]))
+    with pytest.raises(DBAPIError) as as_owner, ledger.owner.begin() as connection:
+        connection.execute(text(EDITS[edit]))
+
+    assert type(as_app.value.orig) is psycopg.errors.InsufficientPrivilege
+    assert type(as_owner.value.orig) is psycopg.errors.RestrictViolation
+
+
+def test_a_select_only_reader_sees_the_closes(ledger: Ledger) -> None:
+    """Closes are Ledger facts a read-only role can follow (the MCP server's, #11), though
+    nothing it does can close a day."""
+    ledger.close(day := a_day())
+    with ledger.owner.begin() as connection:
+        connection.execute(
+            text(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'close_reader')"
+                " THEN CREATE ROLE close_reader NOLOGIN; END IF; END $$"
+            )
+        )
+        connection.execute(text("GRANT USAGE ON SCHEMA ledger TO close_reader"))
+        connection.execute(text("GRANT SELECT ON ledger.daily_closes TO close_reader"))
+    reader = make_engine(str(ledger.owner.url.render_as_string(False)), role="close_reader")
+    try:
+        with reader.connect() as connection:
+            days = set(connection.scalars(text("SELECT banking_day FROM ledger.daily_closes")))
+        assert day in days
+        with pytest.raises(DBAPIError) as raised, reader.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO ledger.daily_closes (banking_day, actor_operator_id, "
+                    "threshold_cents, reconciliation, recorded_at) "
+                    "VALUES (:day, 'op-model', 0, '[]', :at)"
+                ),
+                {"day": a_day(), "at": LATER},
+            )
+        assert type(raised.value.orig) is psycopg.errors.InsufficientPrivilege
+    finally:
+        reader.dispose()
+
+
+# Closing and writing never race.
+
+WAIT = 1.0  # seconds a blocked side is given to show it's blocked
+
+
+def test_a_close_waits_for_a_write_already_inside_the_day_to_commit(ledger: Ledger) -> None:
+    day = a_day()
+    new = ledger.transaction(noon(day))
+    with ThreadPoolExecutor(1) as pool, ledger.app.connect() as connection:
+        with connection.begin():
+            ledger.journal.within(connection).post(new)
+            closing = pool.submit(ledger.close, day)
+            with pytest.raises(TimeoutError):
+                closing.result(timeout=WAIT)  # held back by the write's lock on the day
+        closing.result(timeout=10)  # the write committed, then the day closed
+
+    assert ledger.journal.post(new).replayed  # the write is in, before the close
+    with pytest.raises(DayClosed):
+        ledger.journal.post(ledger.transaction(noon(day)))
+
+
+def _journal_write(ledger: Ledger, at: datetime) -> Callable[[], object]:
+    new = ledger.transaction(at)
+    return lambda: ledger.journal.post(new)
+
+
+def _raw_write(ledger: Ledger, at: datetime) -> Callable[[], object]:
+    """An Entry written straight into the database by its owner, past the Journal."""
+    posted = ledger.journal.post(ledger.transaction(noon(a_day()))).transaction
+
+    def write() -> None:
+        with ledger.owner.begin() as connection:
+            _insert_entry(connection, posted.id, at)
+
+    return write
+
+
+@pytest.mark.parametrize("writer", [_journal_write, _raw_write], ids=["journal", "database"])
+def test_a_write_waits_for_a_close_in_progress_and_then_finds_the_day_closed(
+    ledger: Ledger, writer: Callable[[Ledger, datetime], Callable[[], object]]
+) -> None:
+    day = a_day()
+    write = writer(ledger, noon(day))
+    with ThreadPoolExecutor(1) as pool, ledger.app.connect() as connection:
+        with connection.begin():
+            _insert_close(connection, day)  # its trigger takes the day's lock exclusively
+            writing = pool.submit(write)
+            with pytest.raises(TimeoutError):
+                writing.result(timeout=WAIT)  # held back by the close
+        with pytest.raises((DayClosed, DBAPIError)) as raised:
+            writing.result(timeout=10)
+
+    assert "closed" in str(raised.value)
+    with ledger.owner.connect() as connection:
+        inside = connection.scalar(
+            select(entries.c.id).where(
+                entries.c.effective_at >= banking_day_starts(day),
+                entries.c.effective_at < banking_day_starts(day + timedelta(days=1)),
+            )
+        )
+    assert inside is None
+
+
+def _insert_close(connection: Any, day: date) -> None:
+    connection.execute(
+        text(
+            "INSERT INTO ledger.daily_closes (banking_day, actor_operator_id, override_reason, "
+            "threshold_cents, reconciliation, recorded_at) "
+            "VALUES (:day, 'op-marisol', 'a test', 0, '[]', :at)"
+        ),
+        {"day": day, "at": LATER},
+    )
+
+
+def _insert_entry(connection: Any, transaction_id: int, at: datetime) -> None:
+    account_id = connection.scalar(
+        text("SELECT account_id FROM ledger.entries WHERE transaction_id = :t LIMIT 1"),
+        {"t": transaction_id},
+    )
+    connection.execute(
+        text(
+            "INSERT INTO ledger.entries (transaction_id, account_id, currency, amount, "
+            "effective_at, recorded_at, actor_kind, actor_job_name, actor_job_version) "
+            "VALUES (:t, :a, 'USD', 1, :at, :at, 'system_job', 'raw', '1')"
+        ),
+        {"t": transaction_id, "a": account_id, "at": at},
+    )
+
+
+# Whether a day may close, against a reconciled Scenario.
+
+THURSDAY, FRIDAY, TUESDAY, WEDNESDAY, THURSDAY_10 = (
+    date(2026, 9, 3),
+    date(2026, 9, 4),
+    date(2026, 9, 8),
+    date(2026, 9, 9),
+    date(2026, 9, 10),
+)
+
+
+@dataclass(frozen=True)
+class Reconciled:
+    url: str
+    engine: Engine
+    clock: ManualClock
+    reconciliation: Reconciliation
+
+    def closes(self, threshold_cents: int = 0) -> DailyCloses:
+        return DailyCloses(self.engine, self.clock, [self.reconciliation], threshold_cents)
+
+
+@pytest.fixture(scope="module")
+def reconciled(database_url: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Reconciled]:
+    """The Settlement Report Faults Scenario, reconciled: Thursday 3 has a duplicate (27000
+    open), Friday 4 four Breaks (25500), Tuesday 8 the orphan adjustment (450), Wednesday 9
+    none, and Thursday 10 isn't reconciled (Friday 11's report never comes)."""
+    with fresh_database(database_url, prefix="closeable") as url:
+        found = run(
+            load(SCENARIOS / "settlement-report-faults.yaml"),
+            url,
+            manifest_path=tmp_path_factory.mktemp("manifests") / "faults.json",
+        )
+        engine = make_engine(url, role=LEDGER_APP_ROLE)
+        clock = ManualClock(max(found.ticks[-1], datetime(2026, 9, 20, tzinfo=UTC)))
+        try:
+            yield Reconciled(
+                url, engine, clock, Reconciliation(engine, clock, CsvReports("simulator"))
+            )
+        finally:
+            engine.dispose()
+
+
+def test_a_reconciled_day_with_no_open_breaks_closes_once(reconciled: Reconciled) -> None:
+    closes = reconciled.closes()
+    new = NewDailyClose(actor=MARISOL)
+
+    closed, replayed = closes.close(WEDNESDAY, new)
+    again, replayed_again = closes.close(WEDNESDAY, new)
+
+    assert (replayed, replayed_again) == (False, True)
+    assert again == closed == closes.find(WEDNESDAY)
+    assert closed.override is None
+    assert [(s.provider, s.reconciled, s.open_breaks) for s in closed.reconciliation] == [
+        ("simulator", True, 0)
+    ]
+    assert closed.recorded_at == reconciled.clock.now()
+    with pytest.raises(AlreadyClosed):
+        closes.close(WEDNESDAY, OVERRIDE)
+    with pytest.raises(AlreadyClosed):
+        closes.close(WEDNESDAY, NewDailyClose(actor=Closer(operator_id="op-other")))
+
+
+def test_open_breaks_up_to_the_threshold_close_a_day_and_above_it_do_not(
+    reconciled: Reconciled,
+) -> None:
+    with pytest.raises(CloseRefused, match="27000 USD"):
+        reconciled.closes(threshold_cents=26_999).close(THURSDAY, NewDailyClose(actor=MARISOL))
+
+    closed, _ = reconciled.closes(threshold_cents=27_000).close(
+        THURSDAY, NewDailyClose(actor=MARISOL)
+    )
+
+    assert closed.threshold_cents == 27_000
+    assert closed.reconciliation[0].open_exposure == {"USD": 27_000}
+
+
+def test_resolving_a_days_breaks_lets_it_close(reconciled: Reconciled) -> None:
+    closes = reconciled.closes()
+    with pytest.raises(CloseRefused, match="above the threshold"):
+        closes.close(TUESDAY, NewDailyClose(actor=MARISOL))
+    [orphan] = reconciled.reconciliation.breaks(banking_day=TUESDAY)
+    assert orphan.break_type is BreakType.MISSING_IN_LEDGER
+    reconciled.reconciliation.resolve(
+        orphan.id,
+        NewResolution(actor=Resolver(operator_id="op-marisol"), reason="a stranger's fee"),
+    )
+
+    closed, _ = closes.close(TUESDAY, NewDailyClose(actor=MARISOL))
+
+    assert closed.reconciliation[0].open_breaks == 0
+
+
+def test_an_override_closes_a_day_with_open_breaks_and_records_who_why_and_what_was_open(
+    reconciled: Reconciled,
+) -> None:
+    with pytest.raises(CloseRefused):
+        reconciled.closes(threshold_cents=25_499).close(FRIDAY, NewDailyClose(actor=MARISOL))
+    override = NewDailyClose(
+        actor=Closer(operator_id="op-marisol", proposal_id="prop-1"),
+        override=Override(reason="the four Breaks are with the Provider; closing on time"),
+    )
+
+    closed, _ = reconciled.closes().close(FRIDAY, override)
+
+    assert (closed.actor, closed.override) == (override.actor, override.override)
+    [status] = closed.reconciliation
+    assert (status.reconciled, status.open_breaks, status.open_exposure) == (
+        True,
+        4,
+        {"USD": 25_500},
+    )
+
+
+def test_a_day_not_reconciled_closes_only_with_an_override(reconciled: Reconciled) -> None:
+    with pytest.raises(CloseRefused, match="not reconciled by simulator"):
+        reconciled.closes().close(THURSDAY_10, NewDailyClose(actor=MARISOL))
+
+    closed, _ = reconciled.closes().close(THURSDAY_10, OVERRIDE)
+
+    assert closed.reconciliation[0].reconciled is False
+
+
+def test_a_day_closes_only_once_it_has_ended_and_only_a_banking_day(
+    reconciled: Reconciled,
+) -> None:
+    closes = DailyCloses(
+        reconciled.engine,
+        ManualClock(banking_day_starts(date(2026, 9, 15)) - timedelta(seconds=1)),
+        [reconciled.reconciliation],
+        0,
+    )
+    with pytest.raises(CloseRefused, match="hasn't ended"):
+        closes.close(date(2026, 9, 14), OVERRIDE)
+    with pytest.raises(CloseRefused, match="not a Banking Day"):
+        closes.close(date(2026, 9, 7), OVERRIDE)  # Labor Day
+    with pytest.raises(DailyCloseNotFound):
+        closes.find(date(2026, 9, 14))
+
+
+def test_the_api_closes_a_day_lists_closes_and_reads_one(reconciled: Reconciled) -> None:
+    client = TestClient(
+        create_ledger_app(
+            reconciled.engine, reconciled.clock, provider=RecordedProvider("simulator", {})
+        )
+    )
+    day = "2026-09-11"  # Friday 11: nothing reconciled
+    body = {"actor": {"operator_id": "op-marisol"}}
+
+    assert client.post(f"/daily-closes/{day}", json=body).status_code == 409
+    assert client.post(f"/daily-closes/{day}", json={"actor": {}}).status_code == 422
+    blank = body | {"override": {"reason": "  "}}
+    assert client.post(f"/daily-closes/{day}", json=blank).status_code == 422
+    assert client.get(f"/daily-closes/{day}").status_code == 404
+    overridden = body | {"override": {"reason": "no report came"}}
+    created = client.post(f"/daily-closes/{day}", json=overridden)
+    again = client.post(f"/daily-closes/{day}", json=overridden)
+
+    assert created.status_code == 201, created.text
+    assert created.headers["Location"] == f"/daily-closes/{day}"
+    assert (again.status_code, again.headers["Idempotent-Replayed"]) == (200, "true")
+    assert client.post(f"/daily-closes/{day}", json=body).status_code == 409
+    assert client.get(f"/daily-closes/{day}").json() == created.json()
+    assert day in [c["banking_day"] for c in client.get("/daily-closes").json()]
+
+
+def test_close_day_from_the_command_line(
+    reconciled: Reconciled, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """On the wall clock, which is long past September 2026."""
+    monkeypatch.setenv("DATABASE_URL", reconciled.url)
+    day = "2026-09-14"
+
+    refused = cli.main(["close-day", day, "--operator", "op-marisol"])
+    closed = cli.main(
+        ["close-day", day, "--operator", "op-marisol", "--override-reason", "no reports"]
+    )
+
+    assert (refused, closed) == (2, 0)
+    out = capsys.readouterr()
+    assert "not reconciled" in out.err
+    assert f"{day} closed with an override by op-marisol" in out.out

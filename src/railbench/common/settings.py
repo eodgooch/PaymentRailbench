@@ -42,3 +42,7 @@ class Settings(BaseSettings):
     # How long after a day's second Settlement Report arrives Reconciliation waits before
     # reconciling it, so writes that read the Clock just before have committed (ADR 0015).
     reconciliation_settle_seconds: float = 300
+    # Daily Close (SPEC §3.4, ADR 0016): a reconciled Banking Day closes without an override
+    # only while its open Breaks' total USD exposure is at most this many cents. 0: only
+    # with no open exposure at all. Open exposure in any other currency always blocks.
+    daily_close_threshold_cents: int = 0
