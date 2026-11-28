@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mintwharf Night Report</title>
+<meta name="description" content="A PaymentRailbench Night: an Auction Close with its Payouts and seeded Faults, run on simulated time through Reconciliation, seed {{ report.seed }}.">
+<style>
+:root {
+  --bg: #f7f6f2; --surface: #ffffff; --text: #1d1f23; --muted: #5d636d; --line: #e2e0d8;
+  --accent: #2f5d8a; --pass: #1f7a4d; --pass-bg: #e4f3ea; --fail: #b3261e; --fail-bg: #fbe7e5;
+  --warn-bg: #fdf3dc; --warn: #7a5600;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b; --surface: #1e2126; --text: #e8e6e1; --muted: #a0a6b0; --line: #33373e;
+    --accent: #8db8e6; --pass: #6fd3a0; --pass-bg: #18332a; --fail: #ff8a80; --fail-bg: #3b1e1c;
+    --warn-bg: #3a3020; --warn: #f0c76a;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
+header h1 { font-size: 1.7rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+header p { margin: 0; color: var(--muted); }
+h2 { font-size: 1.25rem; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 2px solid var(--line); }
+h3 { font-size: 1rem; margin: 24px 0 8px; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86em; }
+.banner { margin: 20px 0; padding: 12px 16px; border-radius: 8px; font-weight: 600; }
+.banner.pass { background: var(--pass-bg); color: var(--pass); }
+.banner.fail { background: var(--fail-bg); color: var(--fail); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.tile .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.tile .value { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tile .sub { color: var(--muted); font-size: 0.85rem; }
+.scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 8px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.8rem; font-weight: 650; }
+.pill.pass { background: var(--pass-bg); color: var(--pass); }
+.pill.fail { background: var(--fail-bg); color: var(--fail); }
+.pill.late { background: var(--warn-bg); color: var(--warn); }
+.muted { color: var(--muted); }
+ul.failures { margin: 6px 0 0; padding-left: 18px; color: var(--fail); }
+details { margin-top: 12px; }
+summary { cursor: pointer; color: var(--accent); }
+footer { margin-top: 48px; color: var(--muted); font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>The Night of {{ report.auction_closed_at|when }}</h1>
+  <p>Mintwharf, a fictional collectibles marketplace, on PaymentRailbench's simulated rails.
+    Seed <code>{{ report.seed }}</code>{% if report.commit %}, commit <code>{{ report.commit }}</code>{% endif %}.
+    Simulated time from {{ report.start|when }} to {{ report.end|when }}.</p>
+</header>
+
+{% set failed = report.checks|rejectattr("passed")|list %}
+{% if failed %}
+<div class="banner fail">{{ failed|length }} Ledger check{{ "s" if failed|length != 1 }} failed</div>
+{% else %}
+<div class="banner pass">All Ledger checks passed</div>
+{% endif %}
+
+{% set payouts = report.payouts|sum(attribute="payouts") %}
+{% set paid_out = report.payouts|sum(attribute="amount") %}
+<div class="tiles">
+  <div class="tile"><div class="label">Payouts</div><div class="value">{{ payouts }}</div><div class="sub">{{ paid_out|money(report.currency) }}</div></div>
+  <div class="tile"><div class="label">Lots sold</div><div class="value">{{ report.lots }}</div><div class="sub">{{ report.hammer_total|money(report.currency) }}</div></div>
+  <div class="tile"><div class="label">Faults injected</div><div class="value">{{ report.faults }}</div><div class="sub">from the Fault Manifest</div></div>
+  <div class="tile"><div class="label">Open Breaks</div><div class="value">{{ report.queue|length }}</div><div class="sub">{{ report.queue|sum(attribute="exposure")|money(report.currency) }} exposed</div></div>
+  <div class="tile"><div class="label">Return exceptions</div><div class="value">{{ report.return_exceptions|length }}</div><div class="sub">{{ report.return_exceptions|sum(attribute="exposure")|money(report.currency) }} to recover</div></div>
+  <div class="tile"><div class="label">Banking Days</div><div class="value">{{ report.banking_days|length }}</div><div class="sub">{{ report.reconciled_days }} reconciled</div></div>
+</div>
+
+<section>
+<h2>Night summary</h2>
+<p>One Auction Close: {{ report.lots }} lots from {{ report.customers }} Customers for
+  {{ report.hammer_total|money(report.currency) }}, of which Mintwharf's fee is
+  {{ report.fees|money(report.currency) }}. Buyers funded by ACH pull before the close; the
+  Night ran on through
+  {% if report.banking_days %}{{ report.banking_days|length }} Banking Days of Settlement Reports,
+  {{ report.banking_days|first|day }} to {{ report.banking_days|last|day }},{% endif %}
+  until the last pull's Return Window had closed.</p>
+
+<h3>Payouts</h3>
+<div class="scroll"><table>
+  <thead><tr><th>Kind</th><th>Rail</th><th class="num">Payouts</th><th class="num">Amount</th><th class="num">Paid</th><th class="num">Waiting</th></tr></thead>
+  <tbody>
+  {% for row in report.payouts %}
+    <tr><td>{{ row.kind }}</td><td>{{ row.rail }}</td><td class="num">{{ row.payouts }}</td><td class="num">{{ row.amount|money(report.currency) }}</td><td class="num">{{ row.paid }}</td><td class="num">{{ row.waiting }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+<p class="muted">Waiting: a Standard Payout whose funds aren't Available, because a buyer's pull was returned and isn't paid back.</p>
+
+<h3>Payments by Rail</h3>
+<div class="scroll"><table>
+  <thead><tr><th>Rail</th><th>Direction</th><th class="num">Payments</th><th class="num">Amount</th><th>Ended</th></tr></thead>
+  <tbody>
+  {% for row in report.payments %}
+    <tr><td>{{ row.rail }}</td><td>{{ row.direction }}</td><td class="num">{{ row.payments }}</td><td class="num">{{ row.amount|money(report.currency) }}</td>
+      <td>{% for state, count in row.states %}{{ state }} {{ count }}{{ ", " if not loop.last }}{% endfor %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+
+<h3>Faults injected</h3>
+<div class="scroll"><table>
+  <thead><tr><th>Fault</th><th class="num">Injected</th></tr></thead>
+  <tbody>
+  {% for kind, count in report.fault_counts %}
+    <tr><td><code>{{ kind }}</code></td><td class="num">{{ count }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+<p class="muted">Counts only: which Payment each Fault hit, and its true root cause, stay in the Fault Manifest, which the triage agent is scored against. Seed <code>{{ report.seed }}</code> reproduces the whole Night.</p>
+</section>
+
+<section>
+<h2>Ledger checks</h2>
+<p>The invariants the property tests check after every step, here on the whole Night, as known at its end. At the end nothing may be in flight, so every Clearing Account must be at zero; and no Customer Balance may be short at all, whatever made it short (a Return, a Provider Adjustment or anything else), except a buyer's by their own pulls still in flight.</p>
+<div class="scroll"><table>
+  <thead><tr><th>Check</th><th>Result</th><th>Numbers</th></tr></thead>
+  <tbody>
+  {% for check in report.checks %}
+    <tr><td>{{ check.name }}</td>
+      <td>{% if check.passed %}<span class="pill pass">pass</span>{% else %}<span class="pill fail">fail</span>{% endif %}</td>
+      <td>{{ check.detail|masked }}
+        {% if check.failures %}<ul class="failures">{% for failure in check.failures %}<li>{{ failure|masked }}</li>{% endfor %}</ul>{% endif %}
+      </td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+</section>
+
+<section>
+<h2>Exception Queue</h2>
+<p>Open Breaks from Reconciliation, largest exposure first, then oldest. Ages count to the end of the Night.</p>
+{% if report.queue %}
+<div class="scroll"><table>
+  <thead><tr><th>Break</th><th>Type</th><th>Banking Day</th><th class="num">Exposure</th><th class="num">Age</th><th>Payment</th><th>Detail</th></tr></thead>
+  <tbody>
+  {% for row in report.queue %}
+    <tr><td><code>{{ row.break_id }}</code></td><td>{{ row.break_type|replace("_", " ") }}</td><td>{{ row.banking_day|day }}</td>
+      <td class="num">{{ row.exposure|money(row.currency) }}</td><td class="num">{{ row.age_seconds|age }}</td>
+      <td>{% if row.payment %}<code>{{ row.payment }}</code>{% if row.customer %}<br><span class="muted">{{ row.customer }} {{ row.customer_name or "" }}</span>{% endif %}{% else %}<span class="muted">none in the Ledger</span>{% endif %}</td>
+      <td>{{ row.detail|masked }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% else %}
+<p>No open Breaks.</p>
+{% endif %}
+
+<h3>Return exceptions</h3>
+<p>Returns that left a Customer Balance short: the deficit moved to Recovery Receivable, for a person to work. Not Breaks, so listed beside the Queue.</p>
+{% if report.return_exceptions %}
+<div class="scroll"><table>
+  <thead><tr><th>Customer</th><th>Code</th><th>Returned</th><th class="num">Exposure</th></tr></thead>
+  <tbody>
+  {% for row in report.return_exceptions %}
+    <tr><td>{{ row.customer }} {{ row.name }}</td><td><code>{{ row.return_code }}</code>{% if row.late %} <span class="pill late">Late Return</span>{% endif %}</td>
+      <td>{{ row.effective_at|when }}</td><td class="num">{{ row.exposure|money(row.currency) }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% else %}
+<p>No return exceptions.</p>
+{% endif %}
+</section>
+
+<footer>
+  <p>Every Customer is fictional, and so is Mintwharf. The same seed gives the same Night and this same page. The triage agent's ranked list and its eval table join this report in later milestones.</p>
+</footer>
+</main>
+</body>
+</html>

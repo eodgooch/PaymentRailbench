@@ -46,3 +46,18 @@ def customer_of(code: str) -> str | None:
     other Account."""
     match = _CUSTOMER_BALANCE.match(code)
     return None if match is None else match.group(1)
+
+
+_CLEARING = re.compile(r"^clearing:[^:]+:[^:]+:[a-z]+$")
+_CUSTOMER_BALANCE_ONLY = re.compile(r"^customer:[a-z0-9][a-z0-9._-]*:[a-z]+$")
+
+
+def is_clearing_account(code: str) -> bool:
+    """Whether `code` is a Clearing Account's (`clearing_account`)."""
+    return _CLEARING.match(code) is not None
+
+
+def is_customer_balance(code: str) -> bool:
+    """Whether `code` is a Customer Balance's (`customer_balance_account`), not its
+    Recovery Receivable's."""
+    return _CUSTOMER_BALANCE_ONLY.match(code) is not None

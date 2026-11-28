@@ -436,3 +436,10 @@ def test_a_duplicate_report_line_names_a_payment_that_settles() -> None:
 
     [fault] = plans["first"].report_faults
     assert (fault.kind, fault.event) == ("duplicate_report_line", "settled")
+
+
+def test_a_scenario_can_run_until_a_moment_after_its_start() -> None:
+    assert scenario(until="P61D").until == timedelta(days=61)
+    assert scenario().until is None
+    with pytest.raises(ValidationError, match="after its start"):
+        scenario(until="PT0S")

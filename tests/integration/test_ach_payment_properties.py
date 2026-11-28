@@ -39,6 +39,7 @@ from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
+    initialize,
     invariant,
     precondition,
     rule,
@@ -56,6 +57,12 @@ from railbench.payments.accounts import clearing_account, customer_balance_accou
 from railbench.payments.model import NewPayment
 from railbench.payments.provider import SimulatorProvider
 from railbench.payments.service import Payments
+from railbench.scenarios.checks import (
+    clearing_accounts_hold_what_is_in_flight,
+    no_customer_balance_is_short,
+    replay_reproduces_the_ledger,
+    transactions_balance,
+)
 from railbench.scenarios.replay import replay_inbox
 from railbench.scenarios.runner import fresh_database
 from railbench.scenarios.summary import Summary, ledger_summary
@@ -214,13 +221,52 @@ class AchPullMachine(RuleBasedStateMachine):
             story.append(Event(f"evt-{key}-returned", "returned", returned_at))
         self.pulls.append(Pull(created.id, created.provider_payment_id, customer, amount, story))
 
+    @initialize(
+        plant=st.booleans(),
+        returned=st.booleans(),
+        amount=st.integers(min_value=1, max_value=10**9),
+        settles_after=st.integers(min_value=60, max_value=3 * 24 * 3600),
+        returned_after=st.integers(min_value=0, max_value=10 * 24 * 3600),
+        wait=st.integers(min_value=1, max_value=5 * 24 * 3600),
+    )
+    def maybe_settle_one_out_of_order(
+        self,
+        plant: bool,
+        returned: bool,
+        amount: int,
+        settles_after: int,
+        returned_after: int,
+        wait: int,
+    ) -> None:
+        """Perhaps start the example with a pull settled out of order (its settlement
+        first, then its submission, stale) and perhaps returned, `wait` later (before or
+        after the availability job could run); or start as before, with an empty Ledger.
+        The rules then go on with everything else, redelivering these events too.
+        Left to the rules alone, a stale event and a Return applied after its settlement
+        were rare enough that whether a run exercised them turned on unrelated code:
+        Hypothesis 6.170 (seen with 6.170.22) mixes the literal constants of every loaded
+        local module into its draws (`_get_local_constants` in
+        `hypothesis.internal.conjecture.providers`), so a derandomized run drew differently
+        once the Night's generator was imported, and reached neither."""
+        if not plant:
+            return
+        self.originate(amount, "settled", None, settles_after, returned_after if returned else None)
+        pull = self.pulls[-1]
+        submitted, settled, *rest = pull.events
+        self._deliver(pull, settled, wait=1)
+        self._deliver(pull, submitted, wait=1)
+        for event in rest:  # its Return
+            self._deliver(pull, event, wait=wait)
+
     @precondition(lambda self: self.pulls)
     @rule(data=st.data(), wait=st.integers(min_value=1, max_value=36 * 3600))
     def deliver(self, data: st.DataObject, wait: int) -> None:
         """Deliver any of the Provider's events, in any order, again if it was already sent,
         after some time (never before it happened)."""
         pull = data.draw(st.sampled_from(self.pulls))
-        event = data.draw(st.sampled_from(pull.events))
+        self._deliver(pull, data.draw(st.sampled_from(pull.events)), wait)
+
+    def _deliver(self, pull: Pull, event: Event, wait: int) -> None:
         self.clock.set(max(self.clock.now(), event.occurred_at) + timedelta(seconds=wait))
         before = self._ledger_rows()
         expected = expected_outcome(pull.reached, event.type) if not event.delivered else None
@@ -275,11 +321,15 @@ class AchPullMachine(RuleBasedStateMachine):
     def the_ledger_holds_together(self) -> None:
         summary = self._summary()
         transactions = summary["transactions"]
-        for key, transaction in transactions.items():
-            totals: dict[str, int] = {}
-            for _account, currency, amount, *_ in transaction["entries"]:
-                totals[currency] = totals.get(currency, 0) + amount
-            assert set(totals.values()) <= {0}, key
+        # The Ledger's invariants as the Night's report checks them (railbench.scenarios.checks).
+        for check in (
+            transactions_balance(summary),
+            clearing_accounts_hold_what_is_in_flight(summary),
+            no_customer_balance_is_short(
+                summary, lambda code: self.journal.balances(code, END_OF_TIME)
+            ),
+        ):
+            assert check.passed, (check.name, check.failures)
 
         for pull in self.pulls:
             payment = self.payments.payment(pull.ledger_id)
@@ -335,7 +385,10 @@ class AchPullMachine(RuleBasedStateMachine):
             return
         accounts = {p.customer for p in self.pulls}
         replay_inbox(self.owner, self.target, accounts)
-        assert ledger_summary(self.replay_owner, accounts) == self._summary()
+        check = replay_reproduces_the_ledger(
+            self._summary(), ledger_summary(self.replay_owner, accounts)
+        )
+        assert check.passed, check.failures
 
 
 @pytest.fixture

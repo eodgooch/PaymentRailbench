@@ -12,6 +12,7 @@ You need Docker and [uv](https://docs.astral.sh/uv/).
 make dev    # Postgres 16, migrations, the Ledger API (:8000) and the Simulator (:8100); waits until healthy
 make test   # unit tests, plus integration tests against a throwaway Postgres (testcontainers)
 make lint   # ruff check, ruff format --check, mypy --strict
+make night  # the Night on simulated time, written up as build/night/index.html (needs make dev's Postgres)
 ```
 
 `make down` stops the stack and deletes its data. `make hooks` installs the pre-commit hooks
@@ -136,8 +137,8 @@ in the `simulator` schema (migration `0005`), which the Ledger's role can't read
 `Simulator.tick()` and `Payments.make_available()` by hand. Running services use the wall
 clock and do the same work on timers (`SIMULATOR_TICK_SECONDS`, `LEDGER_TICK_SECONDS`, on in
 Compose), so under `make dev` a pull reaches `submitted` within a second but settles on the
-real next Banking Day. A clock shared by running services, for demos, comes with
-`make night`.
+real next Banking Day. `make night` and `make scenario` run both in-process on a
+`ManualClock` instead, so weeks of Banking Days pass in a minute.
 
 Three settings extend SPEC §13: `LEDGER_WEBHOOK_URL` (where the Simulator delivers Provider
 Events), `SIMULATOR_TICK_SECONDS` and `LEDGER_TICK_SECONDS` (the timers above; `0` turns
@@ -433,6 +434,56 @@ it's for a client, not a person). Outside development, give the role a password 
 (`ALTER ROLE railbench_readonly PASSWORD …`) and keep it out of the repository, like every
 other secret. Drop a kept database when done: `DROP DATABASE "<database>"`.
 
+## The Night and its report
+
+`make night [SEED=n]` runs the headline Night (SPEC §9, ADR 0018) on simulated time and
+writes a static HTML report to `build/night/index.html`:
+
+```sh
+make dev                 # or just Postgres: docker compose up --detach --wait postgres
+make night               # SEED=2026 by default; PAYOUTS=n for a smaller Night; KEEP=1 keeps its database
+                         # (kept with synchronous_commit off: fine to look at, not to keep data in)
+```
+
+The Night is a Scenario generated from the seed (`railbench.night.generate`;
+`python -m railbench.night --dump` prints it as a Scenario file): one Auction Close at 17:00
+New York on Thursday 3 September 2026, the Thursday before Labor Day, with 300 Payouts to
+fictional sellers, about two in five asking for an Instant Payout over RTP (a few over the
+risk limit, a few declined by RTP, and buyer-and-sellers who owe for their own purchases,
+all falling back to Standard over ACH) and the rest Standard over ACH; the buyers' ACH
+pulls funding it; and the seeded Faults, about one of each per hundred Payouts: Late
+Returns (R07, R10, R11) behind Instant Payouts that already went out, early Returns (R01,
+R02, R03) before the funds were Available, duplicate, delayed and out-of-order webhooks, a
+settlement webhook five days late, and every Settlement Report Fault. It runs through the
+following Banking Days until the last pull's R10 Return Window has closed (Wednesday 4
+November), with every Settlement Report ingested and reconciled, in a fresh database, then
+replays its Inbox into a second one.
+
+The page has three sections:
+
+- **Night summary**: the seed and commit, the Auction Close, Payouts by kind (paid, still
+  waiting), Payments by Rail and how they ended, the Banking Days covered, and how many
+  Faults of each kind were injected (counts only: which Payment each hit, and its root
+  cause, stay in the Fault Manifest, `reports/manifests/night-<seed>.json`, which the
+  triage agent is scored against and the page never shows);
+- **Ledger checks**: the property tests' own invariants (`railbench.scenarios.checks`, one
+  definition for both), each pass or fail with its numbers: every Transaction balances per
+  currency; nothing is left in flight and every Clearing Account nets to zero, Payment by
+  Payment; no Customer Balance is left short, whatever the cause, but for a buyer's pulls
+  still in flight, with Return deficits in Recovery Receivable; and replaying the Inbox
+  reproduces the Ledger;
+- **Exception Queue**: the open Breaks, largest exposure first, then oldest, with type,
+  exposure, age (to the Night's end) and the Payment and Customer each concerns, and the
+  return exceptions beside it.
+
+The page is self-contained (inline CSS, no script, nothing fetched), escaped, and free of
+bank account numbers. The same seed and commit give a byte-identical page (tested), since
+nothing on it reads the wall clock. `make night` exits non-zero if a Ledger check fails;
+open Breaks are what a Night is for and don't fail it. It takes about a minute locally;
+CI runs it in a job beside the checks and keeps the page as the `night-report` artifact,
+and the Fault Manifest apart, as `night-fault-manifest`. The triage agent's ranked list
+and the eval table join the report in M2 (#16, #19).
+
 ## Scenarios and delivery Faults
 
 A **Scenario** is a named, seeded YAML file of Customers, ACH pulls, Auction Closes and
@@ -482,7 +533,8 @@ Under these Faults the Ledger stays correct: a stateful property test
 included, in random orders, again, late and contradicting each other, and checks after every step that
 Transactions balance, states only move forward, each event applies once, the Clearing
 Account nets to zero, stale and impossible events write nothing, and balances match the
-Payment's furthest state; another (`test_return_properties.py`) checks that a Return after
+Payment's furthest state (the Ledger-wide ones through `railbench.scenarios.checks`, as the
+Night's report does); another (`test_return_properties.py`) checks that a Return after
 random spending leaves no negative Customer Balance, only the matching Recovery Receivable;
 and replaying the Inbox of a run with every Fault kind into an
 empty database, from that database alone (the availability job's runs are read from what it
@@ -503,13 +555,15 @@ recorded), reproduces the Ledger exactly, Recorded Times included.
 - `src/railbench/daily_close`: closing a Banking Day (the rules are pure) and its CLI; the
   Journal's side, closed days and where a correction goes, is `ledger/closed_days.py`
 - `src/railbench/mcp_server`: the read-only MCP server: its tools (`tools.py`, functions
-  over a read-only connection), the views they return (`views.py`, where account numbers are
-  masked) and the server (`server.py`); the reads it shares with the Ledger are
-  `ledger/reads.py` and `reconciliation/reads.py`
+  over a read-only connection), the views they return (`views.py`; account numbers are
+  masked by `common/masking.py`, as on the Night's report) and the server (`server.py`);
+  the reads it shares with the Ledger are `ledger/reads.py` and `reconciliation/reads.py`
 - `src/railbench/simulator`: the Simulator, a separate service (ADR 0005), with ACH and RTP,
   scripted endings, delivery Faults, and Settlement Reports with their Faults
 - `src/railbench/scenarios`: Scenario files, the runner and CLI, the Fault Manifest, the
-  Inbox replay and the Ledger summary they're compared by
+  Inbox replay, the Ledger summary they're compared by and the Ledger checks over it
+- `src/railbench/night`: the Night: its generator (pure), the report (built and rendered
+  pure, from `templates/report.html.j2`) and `python -m railbench.night`
 - `scenarios/`: the committed Scenario files
 - `migrations/`: Alembic. The baseline creates the `ledger`, `payments` (Payments and the
   Inbox), `reconciliation` and `simulator` schemas; `0002` adds the Ledger tables, triggers
