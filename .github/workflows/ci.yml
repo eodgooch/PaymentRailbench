@@ -39,3 +39,34 @@ jobs:
 
       - name: Tests (unit and testcontainers Postgres)
         run: uv run pytest
+
+  # The full-size Night (SPEC §9), beside the checks: it fails if a Ledger check fails, and
+  # keeps its report as an artifact.
+  night:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --frozen
+
+      - name: Postgres
+        run: docker compose up --detach --wait postgres
+
+      - name: The Night
+        run: make night
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: night-report
+          path: |
+            build/night/
+            reports/manifests/
+          if-no-files-found: warn

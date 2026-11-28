@@ -5,8 +5,10 @@ from collections import Counter
 from datetime import timedelta
 
 import pytest
+import yaml
 
 from railbench.common.returns import is_late, return_code
+from railbench.night.__main__ import main
 from railbench.night.generate import (
     DEFAULT_PAYOUTS,
     FIRST_NAMES,
@@ -152,3 +154,11 @@ def test_a_smaller_night_keeps_every_kind_of_fault() -> None:
 def test_a_night_needs_enough_payouts_for_its_faults() -> None:
     with pytest.raises(ValueError, match="at least"):
         night(1, payouts=5)
+
+
+def test_the_night_dumps_as_a_scenario_file_that_loads_back(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--dump", "--seed", "5", "--payouts", "24"]) == 0
+    dumped = Scenario.model_validate(yaml.safe_load(capsys.readouterr().out))
+    assert dumped == night(5, payouts=24)

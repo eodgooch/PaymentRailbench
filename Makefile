@@ -1,4 +1,4 @@
-.PHONY: help dev readonly-password down logs migrate scenario reconcile close-day mcp test test-unit lint fmt hooks
+.PHONY: help dev readonly-password down logs migrate scenario night reconcile close-day mcp test test-unit lint fmt hooks
 
 UV ?= uv
 # Host ports, overridable when something else already listens on them.
@@ -15,6 +15,7 @@ help:
 	@echo "make down      stop the stack and delete its data"
 	@echo "make logs      follow the stack's logs"
 	@echo "make scenario  run one Scenario (SCENARIO=scenarios/<name>.yaml [SEED=n] [KEEP=1]) against make dev's Postgres"
+	@echo "make night     run the Night (SEED=n, default 2026 [PAYOUTS=n] [KEEP=1]) and write build/night/index.html"
 	@echo "make reconcile reconcile one Banking Day (DAY=YYYY-MM-DD) in make dev's database"
 	@echo "make close-day close one Banking Day (DAY=YYYY-MM-DD OPERATOR=id [OVERRIDE_REASON=...])"
 	@echo "make mcp       run the read-only MCP server over stdio, as railbench_readonly ([AS_OF=ISO time])"
@@ -47,6 +48,12 @@ migrate:
 SCENARIO ?= scenarios/ach-pull-out-of-order.yaml
 scenario:
 	$(UV) run python -m railbench.scenarios run $(SCENARIO) $(if $(SEED),--seed $(SEED)) $(if $(KEEP),--keep)
+
+# The commit the Night's report names: pass COMMIT= to leave it off.
+COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
+night:
+	$(UV) run python -m railbench.night $(if $(SEED),--seed $(SEED)) $(if $(PAYOUTS),--payouts $(PAYOUTS)) \
+		$(if $(COMMIT),--commit $(COMMIT)) $(if $(KEEP),--keep)
 
 reconcile:
 	$(UV) run python -m railbench.reconciliation reconcile $(DAY)
